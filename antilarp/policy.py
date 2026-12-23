@@ -11,6 +11,8 @@ The firewall logic in ``ledger.validate()`` is a fixed PROPERTY; only the
   - which ``statuses`` exist and which are ``terminal`` (no further transition);
   - the ``self_identities`` set a load-bearing critic's ``by`` label must NOT
     collapse to (the anti-self-attestation guard);
+  - whether EVERY crossing needs a proof command (``require_executable_proof``), or
+    only the load-bearing ones, which always do;
   - optional rendering ``icons``.
 
 A stranger swaps in their own ontology by instantiating LimitPolicy (or subclassing
@@ -67,6 +69,11 @@ class LimitPolicy:
     # generic "is this a genuine, non-self, named second party?" gate. Ship neutral
     # defaults plus the agent's own name in a concrete policy.
     self_identities: frozenset[str] = frozenset({"", "self", "me"})
+
+    # load-bearing crossings always need executable proof. Set True to demand it for every
+    # crossing: the agent chooses the load-bearing flag, so this is how an operator
+    # stops it from opting out.
+    require_executable_proof: bool = False
 
     # optional rendering glyphs, status -> icon
     icons: dict[str, str] = field(default_factory=lambda: {

@@ -16,10 +16,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run the firewall + loop test suites (stdlib unittest, zero deps)
+      - name: Run the firewall, loop and executable-proof test suites (stdlib unittest, zero deps)
         run: |
           python3 tests/test_firewall.py
           python3 tests/test_loop.py
+          python3 tests/test_executable_proof.py
 
       - name: Replay demo runs end to end
         run: python3 examples/replay_demo.py

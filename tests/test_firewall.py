@@ -14,6 +14,7 @@ These run against the worked-example policy (``agent_self_improvement``), whose
 """
 from __future__ import annotations
 
+import shlex
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from antilarp import ledger as lg  # noqa: E402
 from antilarp.policies.agent_self_improvement import POLICY  # noqa: E402
+
+PASSING_CMD = shlex.join([sys.executable, "-c", "print('ok')"])
 
 
 class FirewallTests(unittest.TestCase):
@@ -111,7 +114,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ok, ev, msg = self._cross("ll-0001", "built x", "test green",
                                   load_bearing=True,
-                                  critic={"by": "codex", "verdict": "confirm", "note": "re-ran it"})
+                                  critic={"by": "codex", "verdict": "confirm", "note": "re-ran it"},
+                                  proof_cmd=PASSING_CMD)
         self.assertTrue(ok)
         self._append(ev)
         cur = self._fold()["ll-0001"]
@@ -247,7 +251,8 @@ class FirewallTests(unittest.TestCase):
         # decorations are fine for a genuine non-self label — don't over-reject "gpt-5.5"
         self._add("capability", "tooling")
         ok, ev, msg = self._cross("ll-0001", "x", "y",
-                                  load_bearing=True, critic={"by": "gpt-5.5", "verdict": "confirm"})
+                                  load_bearing=True, critic={"by": "gpt-5.5", "verdict": "confirm"},
+                                  proof_cmd=PASSING_CMD)
         self.assertTrue(ok)
 
     def test_load_bearing_bytes_by_refused_no_crash(self):
@@ -336,7 +341,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-              "critic": Swap(by="codex", verdict="confirm")}
+              "critic": Swap(by="codex", verdict="confirm"),
+              "proof_run": lg.run_proof(PASSING_CMD)[0]}
         try:
             self._append(ev)
         finally:

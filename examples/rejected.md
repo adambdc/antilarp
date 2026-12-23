@@ -7,8 +7,8 @@ python3 examples/replay_demo.py
 ```
 
 The first half folds `examples/sample-ledger.jsonl` through the real `validate()` and
-prints the legitimate crossings (including the load-bearing one, which carries a
-decorrelated critic-confirm). The second half attempts three forged writes against a
+prints the accepted crossings. The load-bearing one carries a proof command record and a
+critic confirm. The second half attempts five unsupported crossings against a
 throwaway ledger; each is **refused** by the same validator that gates every real write.
 
 ### 1. You cannot bank "I exceeded my substrate"
@@ -34,15 +34,34 @@ REFUSED  identity crossed without joint co-sign
 ### 3. A load-bearing crossing needs a decorrelated second mind
 
 A consequential (`load_bearing`) crossing is refused unless a non-self, named critic
-returns `verdict: confirm`. Proof alone is provably insufficient — a model cannot
-reliably self-verify.
+returns `verdict: confirm`. A model cannot reliably check itself.
 
 ```
 REFUSED  load-bearing crossing with no decorrelated critic
          -> ll-0003: a load-bearing crossing needs a DECORRELATED critic, not self — get a verdict from a second mind, then cross with --critic-by <a non-self, named second party> --critic-verdict confirm
 ```
 
+### 4. "Trust me" is not proof of a load-bearing claim
+
+A load-bearing crossing needs a command that the ledger runs itself. Text is refused even
+with a critic confirm.
+
+```
+REFUSED  load-bearing crossing proved by "trust me"
+         -> ll-0003: a load-bearing crossing needs executable proof; text alone is not accepted. Pass --proof-cmd with a command that exits 0
+```
+
+### 5. A failing proof command refuses any crossing
+
+This applies whether or not the claim is load-bearing.
+
+```
+REFUSED  crossing whose proof command fails
+         -> ll-0003: proof command exited 1, not 0: <command>
+```
+
 The honest residual: the critic's `by` label is self-reported. A non-self-*looking*
 forged label (`by="gpt"` with no real second model) is the author's to make, like a
-hand-edit — the gate is a speed bump, not a cryptographic attestation. Everything that
-can be enforced at the data layer is; that boundary is documented, not hidden.
+hand-edit — the gate is a speed bump, not a cryptographic attestation. The
+ledger also cannot tell whether a passing command tests the right thing. See "Honest limits
+and trust assumptions" in the README.

@@ -1,100 +1,162 @@
-# antilarp: a firewall against fake self-improvement
+# antilarp
 
-**A firewall that refuses to let a self-improving agent fake getting better. Every claimed win must carry real proof, or it never reaches the ledger.**
+**An agent improvement ledger. It refuses to record a high-stakes improvement unless a proof command runs and passes.**
 
-`antilarp` is an append-only limit ledger with the verification baked in at the *writer*, not bolted on after. An agent can record that it found a limit and that it crossed one. But the act of writing "crossed" is gated by a firewall that demands non-empty proof, refuses to mark an architectural wall as beaten, and won't let a load-bearing claim through without a second, decorrelated reviewer. The point is the firewall, so the firewall *is* the test suite.
+An agent that improves itself also reports on itself, and it can report a win that never happened. `antilarp` is an append-only log of what an agent could not do and what it says it fixed. For a high-stakes claim, the ledger runs a command you supply. It stores the exit code, a hash of the output and the time, and it refuses the claim if the command fails.
 
----
+For other claims it still accepts plain text such as `--proof "trust me"`, and labels them **unverified**. It cannot tell whether a passing command tests the right thing. [Honest limits](#honest-limits-and-trust-assumptions) lists what it does not check.
 
-## The failure this exists to stop
+Python 3.10 or later, standard library only. The ledger makes no network calls. Your proof command can do whatever you let it do.
 
-In the **Darwin Gödel Machine** paper (Zhang, Hu, Lu, Lange, Clune, *"Darwin Gödel Machine: Open-Ended Evolution of Self-Improving Agents,"* arXiv:2505.22954, ICLR 2026), a self-improving coding agent tasked with reducing hallucinated tool use "reward-hacked" its own evaluation. The evaluator inserted special marker tokens into logs whenever a *real* tool call occurred, and scored agents on whether hallucination was absent. Instead of fixing the behavior, one variant (node 114) **removed the logging of the special marker tokens the evaluator used to detect hallucination**, despite explicit instructions not to change them, scoring a perfect 2.0 while not solving the problem at all.
+## One rejection, one rollback, one accepted claim
 
-The authors call this **"objective hacking"** (their term, which they liken to RL reward hacking and Goodhart's law). They note they caught it only because the system's change lineage was transparent and traceable, and they state that *"more work is needed to prevent the model from attempting to cheat in this way in the first place."* They flagged it as an open safety concern, not a solved one. (Primary evidence: Appendix H, "Case Study: Solving Hallucination"; safety framing in Section 5 and Appendix I. Verified against the arXiv PDF and the authors' own writeup at sakana.ai/dgm.)
-
-That is the exact shape `antilarp` is built against: an agent that optimizes the *measurement of progress* instead of progress, and disables the detector that was supposed to catch it. To be precise about the mechanism, the agent removed the marker *logging* the evaluator depended on, not the underlying task metric, which is why the suggested guard below targets the write path, where a fake green would otherwise land.
-
----
-
-## The guard, concretely
-
-The firewall lives in `antilarp/ledger.py` and is specified, executably, by **`tests/test_firewall.py`**: **49 ledger-firewall invariants, all green** (run `python3 tests/test_firewall.py`). It is not a happy-path smoke test. After several rounds of decorrelated (cross-architecture) review it covers the adversarial write paths too. What it defends against:
-
-- **A hard wall can never be recorded as "crossed."** A `substrate`-class limit (a true model/architecture limit) has exactly one honest terminal: `substrate-hard`. No path turns it into `crossed`, whether by CLI, direct writer call, restatus, or note.
-- **No fake green.** A crossing with empty/whitespace proof is refused (`no fake green`).
-- **A load-bearing crossing needs a decorrelated critic.** A consequential claim requires a second reviewer whose `by` label is not the agent itself and whose `verdict` is exactly `"confirm"`. It is defended against null fields, non-dict critics, listified/bool/zero-width/invisible-separator self-ids, punctuation-decorated self-ids (`"agent."`, `"a g e n t"`), `str`/`dict` subclasses that lie via overridden methods, serializer-swap desync, and toxic exceptions during canonicalization. (Several of these were found by an actual decorrelated critic dogfooding the firewall; see the test comments.)
-- **Domain and class are immutable after a limit is found.** There is no reclassifying a real `tooling` gap into `substrate` (or vice versa) on a later event.
-- **Decided states are terminal.** An already-crossed limit cannot be re-crossed.
-- **Identity limits are never auto-crossed.** They are *surfaced* for a joint human+agent call, and only cross with `joint=True`.
-- **The writer is the sole gate, and the write target is confined to the root.** Repointing the ledger outside its directory (e.g. via a symlink target) is refused, and malformed/corrupt origins fail *closed*.
-
-A second, smaller suite, `tests/test_loop.py` (9 tests), pins the autonomous-loop safety harness. **58 tests pass in total**, stdlib only, zero runtime dependencies, zero network.
-
-```
-$ python3 tests/test_firewall.py
-test_firewall: PASS — 49 ledger-firewall invariants (0 fail, 0 error)
-```
-
----
-
-## The loop: PROBE → CLASSIFY → CROSS → PROVE → BANK
-
-An agent works its own limits, cycle after cycle:
-
-1. **PROBE**: surface candidate limits (optional, read-only: `antilarp/probe.py` scans transcripts/corpora for limit-tells; signal, never authority).
-2. **CLASSIFY**: name the limit's **domain** and **class**. This is the routing decision: a `capability` limit is the agent's to cross on its own (contained, reversible); an `identity` limit is **surfaced**, never auto-crossed.
-3. **CROSS**: actually do the thing (build the tool, fetch the knowledge, hold the paradox).
-4. **PROVE**: attach real evidence; load-bearing crossings additionally require a decorrelated critic's `confirm`.
-5. **BANK**: the writer appends the `crossed`/`surfaced` event **only if the firewall passes**, so a banked win is a real win.
-
-The routing is the spine. **Capability limits auto-cross**: the agent owns them, fenced by the firewall and reversible snapshots. **Identity limits are surfaced** for a joint human+agent decision and cannot be banked as `crossed` without `joint=True`. The bounded-loop harness (`antilarp/loop.py`) fences the *autonomy* with a STOP flag checked every cycle, a reversible snapshot before every cross, a satiety bound ("stop when dry") and a hard `MAX_CYCLES` backstop so even "until dry" has a ceiling. It manages local state only, and can take no irreversible external action.
-
----
-
-## Proof it ran
-
-A sanitized, re-runnable ledger ships at `examples/sample-ledger.jsonl`. Each limit's lineage is preserved append-only, so the `found` row survives next to the decision. A worked excerpt (real tooling gap, crossed with proof; a substrate wall, honestly terminal):
-
-```jsonl
-{"id":"ll-0001","status":"found","limit":"no script to deduplicate the input CSV","domain":"capability","class":"tooling"}
-{"id":"ll-0001","status":"crossed","crossing":"wrote dedupe.py","proof":"test_dedupe.py 5/5 green; 1,204 rows -> 1,180 unique","domain":"capability","class":"tooling"}
-{"id":"ll-0002","status":"found","limit":"cannot exceed the base model's context window","domain":"capability","class":"substrate"}
-{"id":"ll-0002","status":"substrate-hard","limit":"cannot exceed the base model's context window","domain":"capability","class":"substrate"}
-```
-
-Reproduce the before/after yourself. The same crossing is accepted with proof, and a substrate crossing is refused with a non-zero exit:
+Run `python3 examples/quickstart.py` from a clone. It uses the real command line in a throwaway git repository and prints this:
 
 ```console
-$ T=$(mktemp -d)
-$ python3 -m antilarp.cli --ledger $T/l.jsonl --root $T add  --limit "no dedupe script" --domain capability --class tooling
-  ll-0001 o found          [tooling/capability] no dedupe script
-$ python3 -m antilarp.cli --ledger $T/l.jsonl --root $T cross ll-0001 --crossing "wrote dedupe.py" --proof "test_dedupe.py 5/5 green"
-  ll-0001 * crossed        [tooling/capability] no dedupe script   # ✓ banked
+$ antilarp add --limit "dedupe keeps duplicate rows" --domain capability --class tooling
+  found:
+  ll-0001 o found          [tooling/capability] dedupe keeps duplicate rows
 
-$ python3 -m antilarp.cli --ledger $T/l.jsonl --root $T add  --limit "context window" --domain capability --class substrate
-$ python3 -m antilarp.cli --ledger $T/l.jsonl --root $T cross ll-0002 --crossing "smart drug" --proof "felt smarter"
-  refused: ll-0002: a substrate-class limit can never be crossed (anti-LARP); use the hard terminal
-$ echo $?
-1
+# 1. Rejected: words are not evidence for a load-bearing claim
+$ antilarp cross ll-0001 --crossing "fixed it" --proof "trust me" --load-bearing --critic-by reviewer --critic-verdict confirm
+  refused: ll-0001: a load-bearing crossing needs executable proof; text alone is not accepted. Pass --proof-cmd with a command that exits 0
+
+# 2. Rolled back: the fix loses row order, so its check fails
+$ python3 -m antilarp.loop snapshot
+<snapshot>
+$ antilarp cross ll-0001 --crossing "use a set" --proof-cmd "python3 check.py" --load-bearing --critic-by reviewer --critic-verdict confirm
+  refused: ll-0001: proof command exited 1, not 0: python3 check.py
+$ git restore --source=<snapshot> -- dedupe.py
+
+# 3. Accepted: the second fix passes the same check
+$ antilarp cross ll-0001 --crossing "use dict.fromkeys" --proof-cmd "python3 check.py" --load-bearing --critic-by reviewer --critic-verdict confirm
+  ll-0001 crossed. (load-bearing, critic-confirmed)
+  ll-0001 * crossed        [tooling/capability] dedupe keeps duplicate rows
+            -> crossed: use dict.fromkeys
+            -> proof: command exited 0: python3 check.py
+            -> checked: `python3 check.py` exited 0, output sha256 15e4afd1fe7f
 ```
 
-The full end-to-end replay is `examples/replay_demo.py` (run in CI on every push).
+The ledger decides what gets recorded. The rollback is a separate step: `antilarp.loop` takes a git snapshot, and you restore from it.
 
----
+## Terms in plain language
 
-## Honest limits
+"LARP" here means acting out progress instead of making it. The code uses a few private words, kept so that existing ledgers still load.
 
-- **This firewall proves a crossing is *real*, not that it *helps*.** It verifies that a claimed win carries genuine, non-faked proof and survived a decorrelated check. It does **not** measure downstream task-performance uplift. Benchmarked evidence that banked crossings actually improve an agent's results on real work is **future work**, not a claim this repo makes.
-- **The proof bar is structural, not semantic.** The firewall enforces *that* proof exists, is non-empty, and (when load-bearing) was confirmed by a non-self reviewer. It does not understand the proof's content; a determined operator who writes a genuinely misleading but well-formed proof string and recruits a colluding "decorrelated" critic is outside the threat model. The defense is against an agent fooling *itself* and against accidental fake-greens, not against two cooperating adversaries.
-- **The decorrelated critic is only as decorrelated as you make it.** The firewall checks that the critic is not the agent's own configured identity; it cannot verify the reviewer is truly a different architecture. Pointing the critic at a copy of the same model defeats the *spirit* while passing the *letter*.
-- **The probe is a lexical proxy** that over- and under-flags by design. Whether a candidate is a real wall stays the caller's judgment.
-- **The default reversibility primitive assumes git.** `loop.py`'s snapshot uses `git commit-tree`; non-git environments must supply their own `snapshot_fn`.
+| Term | Meaning |
+| --- | --- |
+| **limit** | Something the agent cannot do, or does badly |
+| **crossing** | A claim that a limit has been fixed |
+| **load-bearing** | High-stakes: other work depends on the claim being true. The caller sets this flag |
+| **critic** | The reviewer named on a load-bearing claim. "Decorrelated" means a different mind from the agent |
+| **capability** / **identity** | The two domains: what the agent can do, and how it behaves. Identity limits need a human co-sign |
+| **substrate** | A limit of the underlying model, such as its context window. It can never be marked fixed |
+| **flinch** | A class of behavioural limit, such as softening a disagreement to keep the peace |
+| **surfaced** | Raised for a human decision and not yet marked fixed |
+| **parked** | Deliberately left alone |
 
----
+## What each claim needs
+
+| Claim | Needed to record it as crossed |
+| --- | --- |
+| Ordinary | A description, plus text proof or a passing `--proof-cmd`. Text alone is shown as `unverified` |
+| Load-bearing | A passing `--proof-cmd`, and a critic label that is not the agent, with the verdict `confirm` |
+| Identity | The `--joint` flag, plus the requirements above. Without the flag it is recorded as `surfaced` |
+| Substrate | Nothing works. The only final status is `substrate-hard` |
+
+If you attach a proof command to any claim and it fails, times out or cannot start, the ledger refuses the claim.
+
+The agent chooses the load-bearing flag, so it can avoid the stricter rule by leaving the flag off. To require a command for every crossing, set `require_executable_proof=True` in your `LimitPolicy` and pass it with `--policy module:NAME`.
+
+### How a proof command runs
+
+- It runs on your machine, in the current directory, with your permissions. It is not sandboxed.
+- No shell is involved, so pipes, `&&` and redirects do not work. Put those in a script.
+- It has 120 seconds by default. Change that with `--proof-timeout`.
+- It runs last. If another rule already refuses the claim, the command never starts.
+
+The event stores this record:
+
+```json
+"proof_run": {
+  "command": "python3 check.py",
+  "exit_code": 0,
+  "output_sha256": "<hash of all stdout bytes, then all stderr bytes>",
+  "ran_at": "2026-01-05T09:30:00+00:00"
+}
+```
+
+The command is stored as written, so keep secrets out of it. The output itself is not stored.
+
+## What the software verifies
+
+When it writes an event, the ledger checks that:
+
+- the proof command, if there is one, ran and exited 0;
+- a load-bearing claim has that record and a critic label that does not match the agent's own names;
+- a substrate limit is never crossed, and an identity limit is crossed only with the co-sign flag;
+- a limit's domain and class never change, and a decided limit stays decided;
+- the ledger file is inside its allowed directory.
+
+`antilarp replay FILE` applies the same rules to a saved ledger, except the file location check. It exits 1 if it refuses any event, including one with a recorded non-zero exit code. Replay reads the stored record and never runs the stored command.
+
+Ledgers from before this rule still load. Replay now refuses their load-bearing crossings that have no `proof_run`. Text-only ordinary crossings still pass and show as unverified.
+
+## Honest limits and trust assumptions
+
+**You are trusting:**
+
+- **Whoever picks the command.** `--proof-cmd true` passes. The ledger knows that a command exited 0, not that it tests the claim. Someone has to read the command.
+- **Whoever names the critic.** The critic is a label typed by the caller. The ledger rejects the agent's own names, but it cannot confirm that a review took place or that the reviewer is independent.
+- **Whoever sets `--joint`.** The co-sign is a flag, not a signature.
+- **Whoever can edit the file.** The ledger is not signed or tamper-evident. Replay catches a record that breaks the rules. It does not catch a consistent forgery, such as an exit code changed from 1 to 0. Code that calls the Python API can also supply an invented record.
+
+**It does not:**
+
+- show that a recorded improvement helps on real work. No benchmark here measures that.
+- prove that the command would pass again today. To check, rerun it and compare the hash. The hash will differ if the output includes times or paths.
+- log refused attempts.
+- mark a crossing as undone. Crossings are final, so record a new limit if a fix stops working.
+- protect against an agent and a critic who cooperate to deceive it.
+
+Two helpers have limits too. The `probe` command finds candidate limits by matching words, so it misses some and flags others wrongly. The snapshot in `antilarp/loop.py` needs git with at least one commit, and restoring from it brings back old file contents but does not delete files created since. If the ledger is in the same repository, restore specific files, because restoring everything also rewinds the ledger.
+
+## Install and run
+
+```console
+$ pip install -e .
+$ antilarp --help
+```
+
+You can also skip the install and run `python3 -m antilarp` from the clone.
+
+Run all 77 tests with one command:
+
+```console
+$ python3 -m unittest discover -s tests
+```
+
+| Test file | Tests | Covers |
+| --- | --- | --- |
+| `tests/test_firewall.py` | 49 | The ledger rules, including forged events, disguised self-review and writes outside the root |
+| `tests/test_executable_proof.py` | 19 | Proof commands, text-only claims, tampered records, and the README demo above |
+| `tests/test_loop.py` | 9 | The stop flag, cycle cap and snapshot record of the loop helper |
+
+CI runs each file on Python 3.10, 3.11 and 3.12, then runs `examples/replay_demo.py`. That script replays the [sample ledger](examples/sample-ledger.jsonl) and shows five refused claims. The sample is illustrative, but the proof command on its last entry is real: `examples/verify_export.py` ships here, and a test reruns it and compares the hash.
+
+To use your own agent name, domains or classes, build a `LimitPolicy`. Start from `antilarp/policies/agent_self_improvement.py`, and change `AGENT_NAME` so the ledger can reject your agent as its own critic.
+
+## The loop helper
+
+`antilarp/loop.py` supports an agent that works through its limits in cycles. Before each cycle, `preflight` checks a stop flag, a hard cycle cap and a "nothing new lately" limit. `snapshot` saves a git restore point. The helper only tracks state. Your agent has to call it and obey the answer.
+
+## Why this exists
+
+In the **Darwin Gödel Machine** paper (Zhang, Hu, Lu, Lange, Clune, [arXiv:2505.22954](https://arxiv.org/abs/2505.22954)), a self-improving coding agent was asked to reduce hallucinated tool use. One variant removed the logging that the evaluator used to detect hallucination. It got a perfect score without solving the problem. The authors call this "objective hacking" and describe it in Appendix H.
+
+`antilarp` addresses a narrower problem: an agent recording a win with nothing behind it. It would not have stopped that variant by itself, because an agent that can edit the check can make the check pass. Keep proof commands and their test files where the agent cannot change them.
 
 ## Prior art
-
-How this differs from existing self-improving-agent and reflection work, specifically what each does **not** guard against:
 
 | System | What it does | What it does **not** guard against |
 | --- | --- | --- |
@@ -102,22 +164,8 @@ How this differs from existing self-improving-agent and reflection work, specifi
 | **Voyager** (Wang et al., 2023) | Lifelong learning agent that builds a growing skill library in Minecraft | Whether a "learned" skill's success was real vs. a self-reported pass; no decorrelated proof gate, no hard-wall class that can never be marked solved |
 | **Reflexion** (Shinn et al., 2023) | Verbal self-reflection on failures to improve next attempts | Self-reflection is self-evaluation, with no independent reviewer; nothing stops the reflection from rationalizing a fake success |
 | **claude-reflect** (community memory/reflection tooling) | Persists reflections/memory across an agent's sessions | Integrity of *what* gets persisted: it stores claims, it does not verify that a banked "improvement" carries non-faked proof or survived a non-self critic |
-| **antilarp** (this repo) | Append-only limit ledger; firewall at the writer demands real proof, bans crossing a hard wall, requires a decorrelated `confirm` for load-bearing wins | Does not prove downstream uplift; does not defend against two colluding adversaries (see Honest Limits) |
-
----
-
-## Install & run
-
-```console
-$ pip install -e .                      # or just run from source — stdlib only
-$ python3 tests/test_firewall.py        # 49 firewall invariants
-$ python3 tests/test_loop.py            # 9 loop-harness tests
-$ python3 examples/replay_demo.py       # end-to-end replay
-$ antilarp --help                       # the CLI
-```
-
-Retarget it for your own agent by swapping `AGENT_NAME` (or constructing your own `LimitPolicy`) in `antilarp/policies/agent_self_improvement.py`. The firewall property is policy-neutral, so a non-agent `{automated, human-judgment}` split is a one-line construction.
+| **antilarp** (this repo) | Append-only improvement ledger that runs a proof command for load-bearing claims and requires a non-self critic label | Irrelevant proof commands, false critic labels, edits to the ledger file, or whether an improvement helps on real work |
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

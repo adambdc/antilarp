@@ -4,7 +4,8 @@
     python -m antilarp probe --transcripts <dir>
     python -m antilarp add --limit "..." --domain capability --class tooling [--note "..."]
     python -m antilarp cross <id> --crossing "..." --proof "..." [--joint]
-    python -m antilarp cross <id> --crossing "..." --proof "..." \
+    python -m antilarp cross <id> --crossing "..." --proof-cmd "python3 check.py"
+    python -m antilarp cross <id> --crossing "..." --proof-cmd "python3 check.py" \
         --load-bearing --critic-by gpt --critic-verdict confirm --critic-note "re-ran it"
     python -m antilarp park <id> --why "..."
     python -m antilarp hard <id> --why "..."
@@ -45,7 +46,8 @@ def load_policy(spec: str | None) -> LimitPolicy:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="antilarp",
-                                 description="the anti-LARP limit ledger — find a limit, cross it, prove it, bank it")
+                                 description="an agent improvement ledger: record a limit, attach proof, "
+                                             "record the improvement")
     ap.add_argument("--ledger", default="anti-larp-ledger.jsonl", help="ledger file (default ./anti-larp-ledger.jsonl)")
     ap.add_argument("--root", default=None, help="confinement root (default: the ledger's directory)")
     ap.add_argument("--policy", default=None, help="module:NAME of a LimitPolicy (default: the worked example)")
@@ -66,10 +68,15 @@ def build_parser() -> argparse.ArgumentParser:
     cr = sub.add_parser("cross", help="cross a limit (with proof)")
     cr.add_argument("id")
     cr.add_argument("--crossing", required=True, help="the move that crossed it")
-    cr.add_argument("--proof", required=True, help="before/after evidence + any decorrelated check")
+    cr.add_argument("--proof", help="text evidence; stored as an unverified claim unless --proof-cmd is also given")
+    cr.add_argument("--proof-cmd", dest="proof_cmd", metavar="COMMAND",
+                    help="run COMMAND now (no shell, current directory) and record its exit code and output "
+                         "hash; a non-zero exit refuses the crossing. Required with --load-bearing")
+    cr.add_argument("--proof-timeout", dest="proof_timeout", type=float, metavar="SECONDS",
+                    default=L.PROOF_TIMEOUT_DEFAULT, help="limit for --proof-cmd (default %(default)gs)")
     cr.add_argument("--joint", action="store_true", help="a human co-signed (required for a joint-required domain)")
     cr.add_argument("--load-bearing", dest="load_bearing", action="store_true",
-                    help="a consequential crossing: requires a decorrelated critic-confirm")
+                    help="a consequential crossing: requires --proof-cmd and a decorrelated critic-confirm")
     cr.add_argument("--critic-by", dest="critic_by", help="the decorrelated mind that reviewed it (a non-self, named party)")
     cr.add_argument("--critic-verdict", dest="critic_verdict", choices=("confirm", "refute", "unsure"),
                     help="the critic's verdict; a load-bearing crossing needs 'confirm'")
@@ -91,7 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
     qy.add_argument("--status"); qy.add_argument("--domain"); qy.add_argument("--class", dest="klass")
     qy.add_argument("--count", action="store_true"); qy.add_argument("--json", action="store_true")
 
-    rp = sub.add_parser("replay", help="load a ledger file through the REAL validator and print folded state")
+    rp = sub.add_parser("replay", help="re-validate a ledger file (exit 1 if any event is refused; never runs "
+                                       "recorded commands)")
     rp.add_argument("file", help="a JSONL ledger to fold and render")
 
     return ap
@@ -120,7 +128,7 @@ def main(argv=None) -> int:
             print("\n  REFUSED by the firewall on replay:")
             for lid, st, reason in refused:
                 print(f"    {lid} ({st}): {reason}")
-        return 0
+        return 1 if refused else 0
 
     ledger = Path(args.ledger).resolve()  # absolute so the relative default isn't re-nested under root
     root = Path(args.root).resolve() if args.root else ledger.parent
@@ -167,7 +175,8 @@ def main(argv=None) -> int:
             critic = {"by": args.critic_by or "", "verdict": args.critic_verdict or "",
                       "note": args.critic_note or ""}
         ok, ev, msg = L.cross_limit(events, args.id, args.crossing, args.proof, args.joint,
-                                    load_bearing=args.load_bearing, critic=critic, policy=policy)
+                                    load_bearing=args.load_bearing, critic=critic, policy=policy,
+                                    proof_cmd=args.proof_cmd, proof_timeout=args.proof_timeout)
         if not ok:
             print(f"  refused: {msg}"); return 1
         _, err = commit(ev)
