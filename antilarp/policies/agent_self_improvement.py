@@ -17,6 +17,9 @@ them. This policy encodes that ontology, provider- and persona-neutral:
     collapse to. Neutral self-words plus the agent's own configured name, so the
     agent cannot certify its own load-bearing crossing.
 
+  * ``require_executable_proof``: every crossing needs a proof command that the ledger
+    ran and that exited 0. Text alone never crosses a limit.
+
 Swap ``AGENT_NAME`` (or build your own LimitPolicy) to retarget for a different
 agent. A non-agent use — e.g. a ``{automated, human-judgment}`` domain split where
 ``human-judgment`` is the joint-required domain and ``unverifiable`` is the hard
@@ -42,6 +45,7 @@ POLICY = LimitPolicy(
     surfaced_status="surfaced",
     found_status="found",
     self_identities=frozenset({"", "self", "me", AGENT_NAME}),
+    require_executable_proof=True,
     icons={
         "found": "o",          # seen, not yet crossed
         "crossed": "*",        # crossed and proven

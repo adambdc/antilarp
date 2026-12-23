@@ -10,7 +10,7 @@ ledger and prints the firewall's refusal each time:
   1. exceeding the substrate (a hard-class limit recorded as crossed)
   2. crossing an identity limit with no human co-sign
   3. a load-bearing crossing with no decorrelated critic
-  4. a load-bearing crossing whose only proof is the text "trust me"
+  4. an ordinary crossing whose only proof is the text "trust me"
   5. a crossing whose proof command exits non-zero
 """
 from __future__ import annotations
@@ -92,11 +92,10 @@ def show_refusals() -> int:
             print(f"  {'[BUG] ACCEPTED' if ok else 'REFUSED'}  {label}\n           -> {msg}")
 
         cross("load-bearing crossing with no decorrelated critic",
-              proof="200 exports verified", load_bearing=True)
+              proof_cmd=shlex.join([sys.executable, "-c", "pass"]), load_bearing=True)
 
-        # 4. load-bearing, critic label present, but the proof is only words
-        cross("load-bearing crossing proved by \"trust me\"", proof="trust me",
-              load_bearing=True, critic={"by": "reviewer", "verdict": "confirm"})
+        # 4. not load-bearing, and the proof is only words
+        cross("ordinary crossing proved by \"trust me\"", proof="trust me")
 
         # 5. the proof command runs and fails
         cross("crossing whose proof command fails",

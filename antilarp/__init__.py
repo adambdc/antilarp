@@ -2,9 +2,9 @@
 
 A self-improving agent keeps an append-only ledger of its own limits and crosses
 them. A fail-closed validator refuses to record a hard limit as crossed, an
-identity-domain limit crossed without a co-sign flag, or a load-bearing crossing that
-lacks a passing proof command and a confirm from a non-self critic label. Text-only
-proof on other crossings is stored as an unverified claim.
+identity-domain limit crossed without a co-sign flag, any crossing that lacks a passing
+proof command, or a load-bearing crossing that also lacks a confirm from a non-self
+critic label.
 
 The firewall is not prose; it is the test suite (``tests/test_firewall.py``).
 """

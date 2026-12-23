@@ -26,6 +26,7 @@ from antilarp import ledger as lg  # noqa: E402
 from antilarp.policies.agent_self_improvement import POLICY  # noqa: E402
 
 PASSING_CMD = shlex.join([sys.executable, "-c", "print('ok')"])
+PROOF_RUN = lg.run_proof(PASSING_CMD)[0]
 
 
 class FirewallTests(unittest.TestCase):
@@ -52,6 +53,9 @@ class FirewallTests(unittest.TestCase):
         return self._append(lg.add_limit(self._events(), limit, domain, cls))
 
     def _cross(self, lid, crossing, proof, **kw):
+        # Every crossing needs a passing command. Supply one by default, so a refusal here
+        # comes from the rule under test and not from missing executable proof.
+        kw.setdefault("proof_cmd", PASSING_CMD)
         return lg.cross_limit(self._events(), lid, crossing, proof, policy=self.policy, **kw)
 
     def _restatus(self, lid, status, why):
@@ -114,8 +118,7 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ok, ev, msg = self._cross("ll-0001", "built x", "test green",
                                   load_bearing=True,
-                                  critic={"by": "codex", "verdict": "confirm", "note": "re-ran it"},
-                                  proof_cmd=PASSING_CMD)
+                                  critic={"by": "codex", "verdict": "confirm", "note": "re-ran it"})
         self.assertTrue(ok)
         self._append(ev)
         cur = self._fold()["ll-0001"]
@@ -229,7 +232,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-              "critic": LyingCritic(by="agent", verdict="refute")}
+              "critic": LyingCritic(by="agent", verdict="refute"),
+              "proof_run": PROOF_RUN}
         with self.assertRaises(ValueError):
             self._append(ev)
         self.assertEqual(self._fold()["ll-0001"]["status"], "found")
@@ -251,8 +255,7 @@ class FirewallTests(unittest.TestCase):
         # decorations are fine for a genuine non-self label — don't over-reject "gpt-5.5"
         self._add("capability", "tooling")
         ok, ev, msg = self._cross("ll-0001", "x", "y",
-                                  load_bearing=True, critic={"by": "gpt-5.5", "verdict": "confirm"},
-                                  proof_cmd=PASSING_CMD)
+                                  load_bearing=True, critic={"by": "gpt-5.5", "verdict": "confirm"})
         self.assertTrue(ok)
 
     def test_load_bearing_bytes_by_refused_no_crash(self):
@@ -267,7 +270,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-              "critic": {"by": b"agent", "verdict": "confirm"}}
+              "critic": {"by": b"agent", "verdict": "confirm"},
+              "proof_run": PROOF_RUN}
         with self.assertRaises(ValueError):
             self._append(ev)
 
@@ -279,7 +283,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-              "critic": Bomb(by="agent", verdict="confirm")}
+              "critic": Bomb(by="agent", verdict="confirm"),
+              "proof_run": PROOF_RUN}
         with self.assertRaises(ValueError):
             self._append(ev)
         self.assertEqual(self._fold()["ll-0001"]["status"], "found")
@@ -295,7 +300,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-              "critic": Bomb(by="agent", verdict="confirm")}
+              "critic": Bomb(by="agent", verdict="confirm"),
+              "proof_run": PROOF_RUN}
         with self.assertRaises(ValueError):
             self._append(ev)
         self.assertEqual(self._fold()["ll-0001"]["status"], "found")
@@ -308,7 +314,8 @@ class FirewallTests(unittest.TestCase):
         self._add("capability", "tooling")
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-              "critic": Bomb(by="agent", verdict="confirm")}
+              "critic": Bomb(by="agent", verdict="confirm"),
+              "proof_run": PROOF_RUN}
         with self.assertRaises(ValueError):
             self._append(ev)
         self.assertEqual(self._fold()["ll-0001"]["status"], "found")
@@ -320,7 +327,8 @@ class FirewallTests(unittest.TestCase):
                 def items(self, _s=signal): raise _s()
             ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
                   "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
-                  "critic": Bomb(by="agent", verdict="confirm")}
+                  "critic": Bomb(by="agent", verdict="confirm"),
+                  "proof_run": PROOF_RUN}
             with self.assertRaises(signal):
                 self._append(ev)
 
@@ -342,7 +350,7 @@ class FirewallTests(unittest.TestCase):
         ev = {"date": "2026-06-21", "id": "ll-0001", "status": "crossed", "crossing": "x",
               "proof": "y", "load_bearing": True, "domain": "capability", "class": "tooling",
               "critic": Swap(by="codex", verdict="confirm"),
-              "proof_run": lg.run_proof(PASSING_CMD)[0]}
+              "proof_run": PROOF_RUN}
         try:
             self._append(ev)
         finally:
@@ -391,7 +399,7 @@ class FirewallTests(unittest.TestCase):
     def test_append_rejects_arbitrary_substrate_crossed(self):
         """A hand-built crossed event for a hard-class limit is refused at the writer."""
         self._add("capability", "substrate", "the model itself")
-        bad = lg._event("ll-0001", "crossed", crossing="x", proof="y",
+        bad = lg._event("ll-0001", "crossed", crossing="x", proof="y", proof_run=PROOF_RUN,
                          domain="capability", **{"class": "substrate"})
         with self.assertRaises(ValueError):
             self._append(bad)
@@ -399,11 +407,11 @@ class FirewallTests(unittest.TestCase):
 
     def test_append_rejects_identity_crossed_without_joint(self):
         self._add("identity", "flinch", "becoming")
-        bad = lg._event("ll-0001", "crossed", crossing="x", proof="y",
+        bad = lg._event("ll-0001", "crossed", crossing="x", proof="y", proof_run=PROOF_RUN,
                          domain="identity", **{"class": "flinch"})
         with self.assertRaises(ValueError):
             self._append(bad)
-        good = lg._event("ll-0001", "crossed", crossing="x", proof="y", joint=True,
+        good = lg._event("ll-0001", "crossed", crossing="x", proof="y", proof_run=PROOF_RUN, joint=True,
                           domain="identity", **{"class": "flinch"})
         self._append(good)  # joint=True is allowed
         self.assertEqual(self._fold()["ll-0001"]["status"], "crossed")
@@ -417,7 +425,7 @@ class FirewallTests(unittest.TestCase):
     def test_domain_and_class_are_immutable(self):
         """A later event cannot reclassify an existing limit (the reclassification bypass)."""
         self._add("capability", "tooling", "real tooling gap")
-        reclass = lg._event("ll-0001", "crossed", crossing="x", proof="y",
+        reclass = lg._event("ll-0001", "crossed", crossing="x", proof="y", proof_run=PROOF_RUN,
                              domain="capability", **{"class": "substrate"})
         with self.assertRaises(ValueError):
             self._append(reclass)
@@ -511,10 +519,10 @@ class FirewallTests(unittest.TestCase):
         from antilarp.cli import main as cli
         base = ["--ledger", str(self.ledger), "--root", str(self.home)]
         self.assertEqual(cli(base + ["add", "--limit", "x", "--domain", "capability", "--class", "tooling"]), 0)
-        self.assertEqual(cli(base + ["cross", "ll-0001", "--crossing", "c", "--proof", "p"]), 0)
-        self.assertEqual(cli(base + ["cross", "ll-9999", "--crossing", "c", "--proof", "p"]), 1)
+        self.assertEqual(cli(base + ["cross", "ll-0001", "--crossing", "c", "--proof-cmd", PASSING_CMD]), 0)
+        self.assertEqual(cli(base + ["cross", "ll-9999", "--crossing", "c", "--proof-cmd", PASSING_CMD]), 1)
         cli(base + ["add", "--limit", "wall", "--domain", "capability", "--class", "substrate"])
-        self.assertEqual(cli(base + ["cross", "ll-0002", "--crossing", "c", "--proof", "p"]), 1)  # substrate
+        self.assertEqual(cli(base + ["cross", "ll-0002", "--crossing", "c", "--proof-cmd", PASSING_CMD]), 1)  # substrate
         self.assertEqual(cli(base + ["hard", "ll-0002", "--why", "the architecture"]), 0)
         self.assertEqual(cli(base + ["list"]), 0)
         self.assertEqual(cli(base + ["probe", "--limit", "a named wall"]), 0)

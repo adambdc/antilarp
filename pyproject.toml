@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 authors = [{ name = "adambdc" }]
 name = "antilarp"
 version = "0.1.0"
-description = "An agent improvement ledger that refuses load-bearing claims without a passing proof command."
+description = "An agent improvement ledger that refuses any claimed fix without a passing proof command."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

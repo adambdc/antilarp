@@ -7,8 +7,8 @@ python3 examples/replay_demo.py
 ```
 
 The first half folds `examples/sample-ledger.jsonl` through the real `validate()` and
-prints the accepted crossings. The load-bearing one carries a proof command record and a
-critic confirm. The second half attempts five unsupported crossings against a
+prints the accepted crossings. Each carries a proof command record, and the
+load-bearing one also has a critic confirm. The second half attempts five unsupported crossings against a
 throwaway ledger; each is **refused** by the same validator that gates every real write.
 
 ### 1. You cannot bank "I exceeded my substrate"
@@ -41,14 +41,14 @@ REFUSED  load-bearing crossing with no decorrelated critic
          -> ll-0003: a load-bearing crossing needs a DECORRELATED critic, not self — get a verdict from a second mind, then cross with --critic-by <a non-self, named second party> --critic-verdict confirm
 ```
 
-### 4. "Trust me" is not proof of a load-bearing claim
+### 4. "Trust me" is not proof
 
-A load-bearing crossing needs a command that the ledger runs itself. Text is refused even
-with a critic confirm.
+Every crossing needs a command that the ledger runs itself. Text alone is refused whether
+or not the claim is load-bearing.
 
 ```
-REFUSED  load-bearing crossing proved by "trust me"
-         -> ll-0003: a load-bearing crossing needs executable proof; text alone is not accepted. Pass --proof-cmd with a command that exits 0
+REFUSED  ordinary crossing proved by "trust me"
+         -> ll-0003: a crossing needs executable proof; text alone is not accepted. Pass --proof-cmd with a command that exits 0
 ```
 
 ### 5. A failing proof command refuses any crossing

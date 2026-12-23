@@ -55,24 +55,24 @@ def main() -> int:
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "start"]):
             run(["git", *args])
 
-        review = "--load-bearing --critic-by reviewer --critic-verdict confirm"
         antilarp('add --limit "dedupe keeps duplicate rows" --domain capability --class tooling')
 
-        print("\n# 1. Rejected: words are not evidence for a load-bearing claim")
-        antilarp(f'cross ll-0001 --crossing "fixed it" --proof "trust me" {review}', expect=1)
+        print("\n# 1. Rejected: words are not evidence")
+        antilarp('cross ll-0001 --crossing "fixed it" --proof "trust me"', expect=1)
 
         print("\n# 2. Rolled back: the fix loses row order, so its check fails")
         snap = run([sys.executable, "-m", "antilarp.loop", "snapshot"]).splitlines()[0]
         print("$ python3 -m antilarp.loop snapshot\n<snapshot>")
         (work / "dedupe.py").write_text(BAD_FIX)
-        antilarp(f'cross ll-0001 --crossing "use a set" --proof-cmd "python3 check.py" {review}', expect=1)
+        antilarp('cross ll-0001 --crossing "use a set" --proof-cmd "python3 check.py"', expect=1)
         run(["git", "restore", f"--source={snap}", "--", "dedupe.py"])
         print("$ git restore --source=<snapshot> -- dedupe.py")
         if (work / "dedupe.py").read_text() != ORIGINAL:
             raise SystemExit("demo failed: rollback did not restore dedupe.py")
 
-        print("\n# 3. Accepted: the second fix passes the same check")
+        print("\n# 3. Accepted: the second fix passes the same check, and a high-stakes claim also names a reviewer")
         (work / "dedupe.py").write_text(GOOD_FIX)
+        review = "--load-bearing --critic-by reviewer --critic-verdict confirm"
         antilarp(f'cross ll-0001 --crossing "use dict.fromkeys" --proof-cmd "python3 check.py" {review}')
     return 0
 

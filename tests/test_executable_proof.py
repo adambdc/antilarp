@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """test_executable_proof.py: what counts as proof, and what the ledger does with it.
 
-Text is a claim. A command the ledger ran is checked evidence. These tests pin where
-each is accepted, what is recorded, and what replay refuses."""
+Text is a claim. A command the ledger ran is checked evidence. Every
+crossing needs the second kind. These tests pin what is accepted, what is recorded, and
+what replay refuses."""
 from __future__ import annotations
 
 import contextlib
@@ -24,6 +25,7 @@ sys.path.insert(0, str(REPO))
 from antilarp import ledger as lg  # noqa: E402
 from antilarp.cli import main as cli_main  # noqa: E402
 from antilarp.policies.agent_self_improvement import POLICY  # noqa: E402
+from antilarp.policy import DEFAULT_POLICY, LimitPolicy  # noqa: E402
 
 CONFIRM = {"by": "reviewer", "verdict": "confirm"}
 
@@ -70,19 +72,41 @@ class ExecutableProofTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs executable proof"):
             lg.append_event(ev, self.path, self.home, POLICY)
 
-    def test_trust_me_otherwise_accepted_but_labelled_unverified(self):
+    def test_trust_me_refused_when_not_load_bearing(self):
         self._add()
+        before = self.path.read_bytes()
         code, out = self._cli("cross", "ll-0001", "--crossing", "did it", "--proof", "trust me")
-        self.assertEqual(code, 0)
-        self.assertIn("unverified: text-only proof", out)
-        self.assertNotIn("proof_run", self.book.state()["ll-0001"])
-        self.assertIn("1 crossed (0 command-checked)", self.book.render())
+        self.assertEqual(code, 1)
+        self.assertIn("needs executable proof", out)
+        self.assertEqual(self.path.read_bytes(), before)
 
-    def test_strict_policy_refuses_text_for_every_crossing(self):
-        self.book.policy = replace(POLICY, require_executable_proof=True)
+    def test_ordinary_trust_me_refused_at_the_direct_writer(self):
         self._add()
-        self.assertFalse(self.book.cross("ll-0001", "did it", "trust me")[0])
-        self.assertTrue(self.book.cross("ll-0001", "did it", proof_cmd=py("pass"))[0])
+        ev = lg._event("ll-0001", "crossed", crossing="x", proof="trust me")
+        for policy in (POLICY, DEFAULT_POLICY, LimitPolicy()):
+            with self.assertRaisesRegex(ValueError, "needs executable proof"):
+                lg.append_event(ev, self.path, self.home, policy)
+        self.assertEqual(self._status(), "found")
+
+    def test_identity_text_can_be_surfaced_but_not_crossed(self):
+        self._add("identity", "flinch")
+        self.assertTrue(self.book.cross("ll-0001", "x", "trust me")[0])
+        self.assertEqual(self._status(), "surfaced")
+        ok, _, msg = self.book.cross("ll-0001", "x", "trust me", joint=True)
+        self.assertFalse(ok)
+        self.assertIn("needs executable proof", msg)
+        self.assertTrue(self.book.cross("ll-0001", "x", joint=True, proof_cmd=py("pass"))[0])
+
+    def test_relaxed_policy_labels_text_unverified_and_still_guards_load_bearing(self):
+        self.book.policy = replace(POLICY, require_executable_proof=False)
+        self._add()
+        ok, _, msg = self.book.cross("ll-0001", "did it", "trust me", load_bearing=True, critic=CONFIRM)
+        self.assertFalse(ok)
+        self.assertIn("needs executable proof", msg)
+        self.assertTrue(self.book.cross("ll-0001", "did it", "trust me")[0])
+        self.assertNotIn("proof_run", self.book.state()["ll-0001"])
+        self.assertIn("unverified: text-only proof", self.book.render())
+        self.assertIn("1 crossed (0 command-checked)", self.book.render())
 
     def test_non_text_proof_is_not_proof(self):
         self._add()
@@ -180,6 +204,18 @@ class ExecutableProofTests(unittest.TestCase):
         self._tamper()
         self.assertEqual(self._cli("replay", str(self.path))[0], 0)
 
+    def test_replay_refuses_a_text_only_crossing(self):
+        self._add()
+        with self.path.open("a") as f:   # as an older version, or a hand edit, would store it
+            f.write(json.dumps({"id": "ll-0001", "status": "crossed", "crossing": "did it",
+                                "proof": "trust me"}) + "\n")
+        code, out = self._cli("replay", str(self.path))
+        self.assertEqual(code, 1)
+        self.assertIn("REFUSED", out)
+        self.assertIn("needs executable proof", out)
+        self.assertIn("0 crossed", out)
+        self.assertIn("unverified: text-only proof", self._cli("list")[1])
+
     def test_replay_rejects_nonzero_exit(self):
         self._tamper(exit_code=1)
         code, out = self._cli("replay", str(self.path))
@@ -210,14 +246,17 @@ class ExecutableProofTests(unittest.TestCase):
 
     # --- shipped examples ------------------------------------------------------
 
-    def test_sample_ledger_replays_and_its_proof_reproduces(self):
+    def test_sample_ledger_replays_and_its_proofs_reproduce(self):
         sample = REPO / "examples" / "sample-ledger.jsonl"
         self.assertEqual(self._cli("replay", str(sample))[0], 0)
-        recorded = lg.fold_events(lg.load_events(sample, sample.parent))["ll-0005"]["proof_run"]
-        argv = [sys.executable, *shlex.split(recorded["command"])[1:]]
-        again, problem = lg.run_proof(shlex.join(argv), cwd=REPO)
-        self.assertIsNone(problem)
-        self.assertEqual((again["exit_code"], again["output_sha256"]), (0, recorded["output_sha256"]))
+        state = lg.fold_events(lg.load_events(sample, sample.parent))
+        crossed = [e for e in state.values() if e["status"] == "crossed"]
+        self.assertEqual([e["id"] for e in crossed], ["ll-0001", "ll-0005"])
+        for recorded in (e["proof_run"] for e in crossed):
+            argv = [sys.executable, *shlex.split(recorded["command"])[1:]]
+            again, problem = lg.run_proof(shlex.join(argv), cwd=REPO)
+            self.assertIsNone(problem)
+            self.assertEqual((again["exit_code"], again["output_sha256"]), (0, recorded["output_sha256"]))
 
     def test_readme_shows_the_real_quickstart_output(self):
         p = subprocess.run([sys.executable, str(REPO / "examples" / "quickstart.py")],

@@ -3,8 +3,8 @@
 
 A self-improving agent keeps an append-only ledger of its own limits and crosses
 them. The firewall refuses a fixed list of unsupported claims. It checks the form of
-a claim, the exit code of any attached proof command, and the critic label. It does
-not judge whether the command is a relevant test, or whether the critic is real.
+a claim, the exit code of its proof command, and the critic label. It does not judge
+whether the command is a relevant test, or whether the critic is real.
 
 THE FIREWALL — one validator (``validate``) that EVERY write passes through, so it
 binds direct function calls and the CLI alike (not just the happy path). It is
@@ -18,12 +18,13 @@ mechanized in ``tests/test_firewall.py``, not asserted in prose:
     human co-sign (``joint=True``) a cross is recorded ``surfaced``, not ``crossed``.
   - domain & class are IMMUTABLE after ``found`` (no reclassification bypass); decided
     states are terminal (no re-crossing); a crossing needs real ``crossing``+``proof``
-    (no fake green); a LOAD-BEARING crossing needs a DECORRELATED critic-confirm
-    (a model cannot reliably self-verify) AND executable proof (``proof_run``: a
-    command this module ran, with its exit code and output hash); the write target is
-    confined to a root.
+    (no fake green); EVERY crossing needs executable proof (``proof_run``: a command
+    this module ran, with its exit code and output hash); a LOAD-BEARING crossing also
+    needs a DECORRELATED critic-confirm (a model cannot reliably self-verify); the
+    write target is confined to a root.
   - any recorded ``proof_run`` must be well formed with exit code 0, on every event.
-    Text-only proof is accepted for other crossings, and rendered as unverified.
+    A policy can set ``require_executable_proof=False`` to accept text-only proof on
+    crossings that are not load-bearing; those render as unverified.
 
 Append-only event log: each line is one event; the latest per id is current state.
 The ledger is append-only *by convention* — it is NOT cryptographically tamper-
@@ -270,8 +271,7 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
             return f"{lid}: a crossing needs non-empty crossing AND proof (no fake green)"
         # the keystone: a LOAD-BEARING crossing needs a DECORRELATED critic-confirm.
         # Non-empty proof is provably insufficient (a model cannot reliably self-verify);
-        # only an independent mind closes the integrity->validity gap. Non-load-bearing
-        # crossings unchanged.
+        # only an independent mind closes the integrity->validity gap.
         if ev.get("load_bearing"):
             # The critic object and its fields must be EXACT builtins (a str/dict subclass
             # can lie — see _critic_field and append_event's JSON round-trip). Non-dict
@@ -295,10 +295,10 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
                 return (f"{lid}: load-bearing critic verdict is {verdict or 'missing'!r}, not "
                         f"'confirm' — external verification gates the crossing; proof alone "
                         f"does not")
-        # text is a claim; only a command the ledger ran is checked evidence
+        # text is a claim; only a command the ledger ran is checked evidence. A load-bearing
+        # crossing needs one even under a policy that relaxes the rule for the others.
         if (ev.get("load_bearing") or policy.require_executable_proof) and "proof_run" not in ev:
-            kind = "load-bearing crossing" if ev.get("load_bearing") else "crossing under this policy"
-            return (f"{lid}: a {kind} needs executable proof; text alone is not accepted. "
+            return (f"{lid}: a crossing needs executable proof; text alone is not accepted. "
                     f"Pass --proof-cmd with a command that exits 0")
     elif status == policy.hard_status:
         if cls != policy.hard_class:
@@ -359,8 +359,8 @@ def cross_limit(events, lid, crossing, proof=None, joint=False, today=None,
                 proof_cmd=None, proof_timeout=PROOF_TIMEOUT_DEFAULT, proof_cwd=None):
     """Try to cross a limit. Returns (ok, event_or_None, message). The firewall lives in
     ``validate``; the hard class is refused, a joint-required domain without a co-sign
-    becomes ``surfaced``, and a load-bearing crossing without a decorrelated critic-confirm
-    and executable proof is refused.
+    becomes ``surfaced``, a crossing without executable proof is refused, and so is a
+    load-bearing crossing without a decorrelated critic-confirm.
 
     ``proof_cmd`` is run by ``run_proof`` and stored as ``proof_run``. Every other rule is
     checked first, so a crossing that is illegal anyway never executes its command."""

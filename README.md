@@ -1,10 +1,10 @@
 # antilarp
 
-**An agent improvement ledger. It refuses to record a high-stakes improvement unless a proof command runs and passes.**
+**An agent improvement ledger. It refuses to record any improvement unless a proof command runs and passes.**
 
-An agent that improves itself also reports on itself, and it can report a win that never happened. `antilarp` is an append-only log of what an agent could not do and what it says it fixed. For a high-stakes claim, the ledger runs a command you supply. It stores the exit code, a hash of the output and the time, and it refuses the claim if the command fails.
+An agent that improves itself also reports on itself, and it can report a win that never happened. `antilarp` is an append-only log of what an agent could not do and what it says it fixed. For every claimed fix, the ledger runs a command you supply. It stores the exit code, a hash of the output and the time, and it refuses the claim if the command fails.
 
-For other claims it still accepts plain text such as `--proof "trust me"`, and labels them **unverified**. It cannot tell whether a passing command tests the right thing. [Honest limits](#honest-limits-and-trust-assumptions) lists what it does not check.
+Plain text such as `--proof "trust me"` is never enough by itself. The ledger cannot tell whether a passing command tests the right thing, and a trivial command such as `true` passes. [Honest limits](#honest-limits-and-trust-assumptions) lists what it does not check.
 
 Python 3.10 or later, standard library only. The ledger makes no network calls. Your proof command can do whatever you let it do.
 
@@ -17,18 +17,18 @@ $ antilarp add --limit "dedupe keeps duplicate rows" --domain capability --class
   found:
   ll-0001 o found          [tooling/capability] dedupe keeps duplicate rows
 
-# 1. Rejected: words are not evidence for a load-bearing claim
-$ antilarp cross ll-0001 --crossing "fixed it" --proof "trust me" --load-bearing --critic-by reviewer --critic-verdict confirm
-  refused: ll-0001: a load-bearing crossing needs executable proof; text alone is not accepted. Pass --proof-cmd with a command that exits 0
+# 1. Rejected: words are not evidence
+$ antilarp cross ll-0001 --crossing "fixed it" --proof "trust me"
+  refused: ll-0001: a crossing needs executable proof; text alone is not accepted. Pass --proof-cmd with a command that exits 0
 
 # 2. Rolled back: the fix loses row order, so its check fails
 $ python3 -m antilarp.loop snapshot
 <snapshot>
-$ antilarp cross ll-0001 --crossing "use a set" --proof-cmd "python3 check.py" --load-bearing --critic-by reviewer --critic-verdict confirm
+$ antilarp cross ll-0001 --crossing "use a set" --proof-cmd "python3 check.py"
   refused: ll-0001: proof command exited 1, not 0: python3 check.py
 $ git restore --source=<snapshot> -- dedupe.py
 
-# 3. Accepted: the second fix passes the same check
+# 3. Accepted: the second fix passes the same check, and a high-stakes claim also names a reviewer
 $ antilarp cross ll-0001 --crossing "use dict.fromkeys" --proof-cmd "python3 check.py" --load-bearing --critic-by reviewer --critic-verdict confirm
   ll-0001 crossed. (load-bearing, critic-confirmed)
   ll-0001 * crossed        [tooling/capability] dedupe keeps duplicate rows
@@ -59,14 +59,16 @@ The ledger decides what gets recorded. The rollback is a separate step: `antilar
 
 | Claim | Needed to record it as crossed |
 | --- | --- |
-| Ordinary | A description, plus text proof or a passing `--proof-cmd`. Text alone is shown as `unverified` |
-| Load-bearing | A passing `--proof-cmd`, and a critic label that is not the agent, with the verdict `confirm` |
-| Identity | The `--joint` flag, plus the requirements above. Without the flag it is recorded as `surfaced` |
+| Ordinary | A description and a passing `--proof-cmd`. You can add a text note with `--proof` |
+| Load-bearing | The same, plus a critic label that is not the agent, with the verdict `confirm` |
+| Identity | The `--joint` flag, plus the requirements above. Without the flag it is recorded as `surfaced`, which is not a crossing and does not need a command |
 | Substrate | Nothing works. The only final status is `substrate-hard` |
 
-If you attach a proof command to any claim and it fails, times out or cannot start, the ledger refuses the claim.
+If the proof command fails, times out or cannot start, the ledger refuses the claim. This includes a command attached to a `surfaced` claim.
 
-The agent chooses the load-bearing flag, so it can avoid the stricter rule by leaving the flag off. To require a command for every crossing, set `require_executable_proof=True` in your `LimitPolicy` and pass it with `--policy module:NAME`.
+The agent chooses the load-bearing flag, so it can avoid the critic rule by leaving the flag off. It cannot avoid the proof command that way.
+
+The command rule is on by default in `LimitPolicy`. A custom policy can set `require_executable_proof=False`. The ledger then accepts text for crossings that are not load-bearing and shows them as `unverified`.
 
 ### How a proof command runs
 
@@ -92,15 +94,15 @@ The command is stored as written, so keep secrets out of it. The output itself i
 
 When it writes an event, the ledger checks that:
 
-- the proof command, if there is one, ran and exited 0;
-- a load-bearing claim has that record and a critic label that does not match the agent's own names;
+- every crossing has a record of a proof command that ran and exited 0;
+- a load-bearing claim also has a `confirm` verdict and a critic label that does not match the agent's own names;
 - a substrate limit is never crossed, and an identity limit is crossed only with the co-sign flag;
 - a limit's domain and class never change, and a decided limit stays decided;
 - the ledger file is inside its allowed directory.
 
-`antilarp replay FILE` applies the same rules to a saved ledger, except the file location check. It exits 1 if it refuses any event, including one with a recorded non-zero exit code. Replay reads the stored record and never runs the stored command.
+`antilarp replay FILE` applies the same rules to a saved ledger, except the file location check. It exits 1 if it refuses any event, including a crossing with no `proof_run` or with a recorded non-zero exit code. Replay reads the stored record and never runs the stored command.
 
-Ledgers from before this rule still load. Replay now refuses their load-bearing crossings that have no `proof_run`. Text-only ordinary crossings still pass and show as unverified.
+Ledgers from before this rule still load. Replay refuses every crossing in them that has no `proof_run`, and `list` shows those crossings as `unverified`. They stay closed, so to prove one, add the limit again and cross the new entry with a command.
 
 ## Honest limits and trust assumptions
 
@@ -108,6 +110,7 @@ Ledgers from before this rule still load. Replay now refuses their load-bearing 
 
 - **Whoever picks the command.** `--proof-cmd true` passes. The ledger knows that a command exited 0, not that it tests the claim. Someone has to read the command.
 - **Whoever names the critic.** The critic is a label typed by the caller. The ledger rejects the agent's own names, but it cannot confirm that a review took place or that the reviewer is independent.
+- **Whoever chooses the policy.** A policy passed with `--policy` can turn the command rule off for ordinary claims.
 - **Whoever sets `--joint`.** The co-sign is a flag, not a signature.
 - **Whoever can edit the file.** The ledger is not signed or tamper-evident. Replay catches a record that breaks the rules. It does not catch a consistent forgery, such as an exit code changed from 1 to 0. Code that calls the Python API can also supply an invented record.
 
@@ -130,7 +133,7 @@ $ antilarp --help
 
 You can also skip the install and run `python3 -m antilarp` from the clone.
 
-Run all 77 tests with one command:
+Run all 80 tests with one command:
 
 ```console
 $ python3 -m unittest discover -s tests
@@ -139,10 +142,10 @@ $ python3 -m unittest discover -s tests
 | Test file | Tests | Covers |
 | --- | --- | --- |
 | `tests/test_firewall.py` | 49 | The ledger rules, including forged events, disguised self-review and writes outside the root |
-| `tests/test_executable_proof.py` | 19 | Proof commands, text-only claims, tampered records, and the README demo above |
+| `tests/test_executable_proof.py` | 22 | Proof commands, refused text-only claims, tampered records, and the README demo above |
 | `tests/test_loop.py` | 9 | The stop flag, cycle cap and snapshot record of the loop helper |
 
-CI runs each file on Python 3.10, 3.11 and 3.12, then runs `examples/replay_demo.py`. That script replays the [sample ledger](examples/sample-ledger.jsonl) and shows five refused claims. The sample is illustrative, but the proof command on its last entry is real: `examples/verify_export.py` ships here, and a test reruns it and compares the hash.
+CI runs each file on Python 3.10, 3.11 and 3.12, then runs `examples/replay_demo.py`. That script replays the [sample ledger](examples/sample-ledger.jsonl) and shows five refused claims. The sample is illustrative, but the proof commands on its two crossings are real: `examples/verify_dedupe.py` and `examples/verify_export.py` ship here, and a test reruns both and compares the hashes.
 
 To use your own agent name, domains or classes, build a `LimitPolicy`. Start from `antilarp/policies/agent_self_improvement.py`, and change `AGENT_NAME` so the ledger can reject your agent as its own critic.
 
@@ -164,7 +167,7 @@ In the **Darwin Gödel Machine** paper (Zhang, Hu, Lu, Lange, Clune, [arXiv:2505
 | **Voyager** (Wang et al., 2023) | Lifelong learning agent that builds a growing skill library in Minecraft | Whether a "learned" skill's success was real vs. a self-reported pass; no decorrelated proof gate, no hard-wall class that can never be marked solved |
 | **Reflexion** (Shinn et al., 2023) | Verbal self-reflection on failures to improve next attempts | Self-reflection is self-evaluation, with no independent reviewer; nothing stops the reflection from rationalizing a fake success |
 | **claude-reflect** (community memory/reflection tooling) | Persists reflections/memory across an agent's sessions | Integrity of *what* gets persisted: it stores claims, it does not verify that a banked "improvement" carries non-faked proof or survived a non-self critic |
-| **antilarp** (this repo) | Append-only improvement ledger that runs a proof command for load-bearing claims and requires a non-self critic label | Irrelevant proof commands, false critic labels, edits to the ledger file, or whether an improvement helps on real work |
+| **antilarp** (this repo) | Append-only improvement ledger that runs a proof command for every claimed fix and requires a non-self critic label on load-bearing ones | Irrelevant proof commands, false critic labels, edits to the ledger file, or whether an improvement helps on real work |
 
 ## License
 
