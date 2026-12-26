@@ -38,6 +38,7 @@ domains / the critic self-identity reject-set) all come from an injected
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -50,25 +51,44 @@ from datetime import date as _date
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:     # not a POSIX system: reading works, writing is refused
+    fcntl = None
+
 from .policy import DEFAULT_POLICY, LimitPolicy
-from .safe_io import iter_jsonl_dicts, resolve_in_root, safe_read_text
+from .safe_io import MAX_BYTES, iter_jsonl_dicts, loads_strict, read_jsonl_strict, resolve_in_root
 
 
 # --- ledger I/O (append-only; latest event per id wins) -----------------------
 
 def load_events(ledger: Path, root: Path) -> list[dict]:
-    """All events, oldest first. A malformed line is skipped but WARNED: the ledger
-    is load-bearing, so a corrupted entry must nag, not vanish."""
+    """Best-effort view for display: all readable events, oldest first. A malformed line or
+    an unreadable file is WARNED about, not raised. Replay and every write use
+    ``read_ledger`` instead."""
     return list(iter_jsonl_dicts(ledger, root, warn=True))
 
 
+def read_ledger(ledger: Path, root: Path, missing_ok: bool = False) -> list[dict]:
+    """The authoritative read: every event, or LedgerReadError (a ValueError) if the file is
+    missing, unreadable, oversized or malformed. ``missing_ok`` lets a write start a new ledger."""
+    return read_jsonl_strict(ledger, root, missing_ok=missing_ok)
+
+
+_IMMUTABLE = ("limit", "domain", "class")   # fixed by a limit's first event
+
+
 def fold_events(events: list[dict]) -> dict[str, dict]:
-    """Collapse the event log to current state: latest event per id, first-seen order."""
+    """Collapse the event log to current state: latest event per id, first-seen order. The
+    immutable fields always come from the first event, so a later one cannot blank them."""
+    first: dict[str, dict] = {}
     cur: dict[str, dict] = {}
     for e in events:
         lid = e.get("id")
         if isinstance(lid, str) and lid:
-            cur[lid] = e  # re-assigning a key keeps its original position (py3.7+)
+            origin = first.setdefault(lid, e)
+            # re-assigning a key keeps its original position (py3.7+)
+            cur[lid] = {**e, **{k: origin[k] for k in _IMMUTABLE if k in origin}}
     return cur
 
 
@@ -241,6 +261,8 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
             return f"invalid domain: {ev.get('domain')!r}"
         if ev.get("class") not in policy.classes:
             return f"invalid class: {ev.get('class')!r}"
+        if not _filled(ev.get("limit")):
+            return f"new limit {lid} needs non-empty limit text"
         return None
 
     # an existing limit — domain & class are immutable (set at ``found``); the
@@ -249,10 +271,15 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
     domain, cls = origin.get("domain"), origin.get("class")
     if cls not in policy.classes or domain not in policy.domains:
         return f"{lid}: corrupt origin (class={cls!r}, domain={domain!r}); refusing"
+    if not _filled(origin.get("limit")):
+        return f"{lid}: corrupt origin (no limit text); refusing"
     if "domain" in ev and ev["domain"] != domain:
         return f"{lid}: domain is immutable ({domain}); refusing to reclassify"
     if "class" in ev and ev["class"] != cls:
         return f"{lid}: class is immutable ({cls}); refusing to reclassify"
+    # a writer holding a stale id must not replace someone else's limit with its own
+    if "limit" in ev and ev["limit"] != origin.get("limit"):
+        return f"{lid}: limit text is immutable; refusing to replace it"
 
     prev = (fold_events(events).get(lid) or {}).get("status", policy.found_status)
     if policy.is_terminal(prev):
@@ -260,11 +287,11 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
     if status == prev:
         return None  # a same-status note/annotation on an OPEN limit — not a transition
 
-    if status == "crossed":
+    if policy.is_crossing(status):   # "crossed", or any status the policy added
         if cls == policy.hard_class:
             return (f"{lid}: a {policy.hard_class}-class limit can never be crossed "
                     f"(anti-LARP); use the hard terminal")
-        if policy.requires_joint(domain) and not ev.get("joint"):
+        if policy.requires_joint(domain) and ev.get("joint") is not True:   # "false" is truthy
             return (f"{lid}: domain {domain!r} is not auto-crossed; surface it, or cross "
                     f"with joint=True (a human co-sign)")
         if not _filled(ev.get("crossing")) or not _filled(ev.get("proof")):
@@ -280,14 +307,13 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
             critic = raw if type(raw) is dict else {}     # EXACT dict — a subclass lies via __getitem__
             by = _critic_field(critic.get("by"))
             verdict = _critic_field(critic.get("verdict"))
-            # the self-check runs on the ALNUM CORE, so a punctuation/space-decorated self
-            # id ("agent.", "a g e n t", "self_", "me-") collapses to its core and is still
+            # the self-check (policy.is_self) runs on the ALNUM CORE of both names, so a
+            # punctuation/space-decorated self id ("agent.", "a g e n t", "self_", "me-") collapses to its core and is still
             # refused. verdict stays an EXACT "confirm" below. (A non-self-LOOKING forged
             # label — by="codex" with no real codex — is the conceded out-of-scope case: a
             # forged label, like a hand-edit, is the author's to make; the gate is a speed
             # bump, not a cryptographic attestation.)
-            by_core = re.sub(r"[^a-z0-9]", "", by)
-            if by_core in policy.self_identities:
+            if policy.is_self(by):
                 return (f"{lid}: a load-bearing crossing needs a DECORRELATED critic, not self "
                         f"— get a verdict from a second mind, then cross with "
                         f"--critic-by <a non-self, named second party> --critic-verdict confirm")
@@ -312,23 +338,55 @@ def validate(events: list[dict], ev: dict, policy: LimitPolicy = DEFAULT_POLICY)
     return None
 
 
-def append_event(ev: dict, ledger: Path, root: Path,
-                 policy: LimitPolicy = DEFAULT_POLICY) -> dict:
-    """The SOLE writer. Confines the target to ``root``, then SERIALIZES ONCE: it validates
-    the parse of the exact bytes it will write, and writes those same bytes. (Validating a
-    re-serialization — a second json.dumps — would let a malicious object rebind json.dumps
-    between validate and write, desyncing them. One serialization makes that impossible: we
-    write exactly what we validated.) Raises ValueError on a refused write — so no DATA path,
-    CLI or direct call, can bank an illegal event. (Arbitrary CODE the author runs in-process
-    — monkeypatching stdlib, rebinding validate, writing the file directly — is out of scope:
-    that is a hand-edit by another name, and the ledger is append-only by convention, not
-    cryptographically tamper-proof against its author.)"""
+@contextlib.contextmanager
+def _locked(ledger: Path, root: Path):
+    """Confine ``ledger`` to ``root`` and hold an exclusive lock on ``<ledger>.lock``; yields the
+    resolved path. The lock file is left in place: deleting it would let two writers lock two
+    different files. Not reentrant."""
     safe = resolve_in_root(ledger, root)
     if safe is None:
         raise ValueError(f"ledger path escapes root; refusing to write: {ledger}")
+    if fcntl is None:
+        raise ValueError("this platform has no fcntl file locking; refusing to write")
     try:
-        line = json.dumps(ev, ensure_ascii=False)  # serialize ONCE -> the exact bytes we will write
-        ev = json.loads(line)                      # validate the parse of THOSE bytes (plain builtins)
+        fd = os.open(f"{safe}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o666)
+    except OSError as e:
+        raise ValueError(f"cannot open lock file {safe}.lock: {e.strerror}") from e
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as e:
+            raise ValueError(f"cannot lock {safe}.lock: {e.strerror}") from e
+        yield safe
+    finally:
+        os.close(fd)   # releases the lock
+
+
+def append_event(ev: dict, ledger: Path, root: Path,
+                 policy: LimitPolicy = DEFAULT_POLICY) -> dict:
+    """Validate ``ev`` against the current ledger and append it, under the lock. Raises
+    ValueError on a refused write — so no DATA path, CLI or direct call, can bank an illegal
+    event — and refuses to extend a ledger it cannot read in full. (Arbitrary CODE the author
+    runs in-process — monkeypatching stdlib, rebinding validate, writing the file directly — is
+    out of scope: that is a hand-edit by another name, and the ledger is append-only by
+    convention, not cryptographically tamper-proof against its author.)"""
+    with _locked(ledger, root) as safe:
+        return _append_locked(ev, read_ledger(safe, root, missing_ok=True), safe, policy)
+
+
+def _append_locked(ev: dict, events: list[dict], safe: Path, policy: LimitPolicy) -> dict:
+    """The SOLE writer; the caller holds the lock and read ``events`` under it. SERIALIZES
+    ONCE: it validates the parse of the exact bytes it will write, and writes those same
+    bytes. (Validating a re-serialization — a second json.dumps — would let a malicious object
+    rebind json.dumps between validate and write, desyncing them. One serialization makes that
+    impossible: we write exactly what we validated.)"""
+    try:
+        line = json.dumps(ev, ensure_ascii=False, allow_nan=False)  # serialize ONCE -> the exact bytes we will write
+        # legal inside a JSON string, but many tools treat these as line breaks, so escape them
+        for ch in "\u0085\u2028\u2029":
+            line = line.replace(ch, f"\\u{ord(ch):04x}")
+        data = (line + "\n").encode("utf-8")
+        ev = loads_strict(line)                    # validate the parse of THOSE bytes (plain builtins)
     except (KeyboardInterrupt, SystemExit):
         raise  # genuine control-flow signals propagate — never swallow Ctrl-C / sys.exit
     except BaseException:  # noqa: BLE001 — catch the ROOT minus the two signals above, so GeneratorExit
@@ -338,19 +396,31 @@ def append_event(ev: dict, ledger: Path, root: Path,
         # intended — so the "exotic exception escapes" class is exhaustively closed.
         raise ValueError("firewall: event is not plain JSON — canonicalization failed "
                          "(unserializable value, or an object that raised during encoding)") from None
-    reason = validate(load_events(ledger, root), ev, policy)
+    reason = validate(events, ev, policy)
     if reason:
         raise ValueError(f"firewall: {reason}")
-    with safe.open("a", encoding="utf-8") as f:
-        f.write(line + "\n")  # the SAME bytes we validated — no second json.dumps to hijack
+    try:
+        with safe.open("a+b") as f:
+            size = f.seek(0, os.SEEK_END)
+            if size:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":      # a hand-edited last line: don't glue this event to it
+                    data = b"\n" + data
+            if size + len(data) > MAX_BYTES:   # past this size the ledger could not be read back
+                raise ValueError(f"ledger would exceed the {MAX_BYTES}-byte limit; refusing to write: {safe}")
+            f.write(data)  # the SAME bytes we validated — no second json.dumps to hijack
+    except OSError as e:
+        raise ValueError(f"cannot write ledger {safe}: {e.strerror}") from e
     return ev
 
 
 # --- the actions (each builds an event; validate / append_event re-check) ------
 
-def add_limit(events, limit, domain, cls, note=None, today=None, prefix="ll-"):
-    """Record a newly-found limit (status ``found``). Returns the event (caller appends)."""
-    return _event(next_id(events, prefix), "found", today, limit=limit, domain=domain,
+def add_limit(events, limit, domain, cls, note=None, today=None, prefix="ll-",
+              policy: LimitPolicy = DEFAULT_POLICY):
+    """Record a newly-found limit (status ``policy.found_status``). Returns the event (caller
+    appends)."""
+    return _event(next_id(events, prefix), policy.found_status, today, limit=limit, domain=domain,
                   note=note, **{"class": cls})
 
 
@@ -363,7 +433,11 @@ def cross_limit(events, lid, crossing, proof=None, joint=False, today=None,
     load-bearing crossing without a decorrelated critic-confirm.
 
     ``proof_cmd`` is run by ``run_proof`` and stored as ``proof_run``. Every other rule is
-    checked first, so a crossing that is illegal anyway never executes its command."""
+    checked first, so a crossing that is illegal anyway never executes its command.
+
+    ``joint`` must be a real bool: a string such as "false" raises TypeError."""
+    if type(joint) is not bool:
+        raise TypeError(f"joint must be True or False, not {type(joint).__name__}")
     cur = fold_events(events).get(lid)
     if cur is None:
         return False, None, f"no such limit: {lid}"
@@ -400,7 +474,7 @@ def cross_limit(events, lid, crossing, proof=None, joint=False, today=None,
             f"{lid} is domain={base['domain']} — NOT auto-crossed. Recorded as SURFACED for a "
             f"joint decision. Re-run with joint=True once a human has co-signed.")
 
-    ev = _event(lid, "crossed", today, crossing=crossing, proof=proof, joint=bool(joint),
+    ev = _event(lid, "crossed", today, crossing=crossing, proof=proof, joint=joint,
                 load_bearing=bool(load_bearing), critic=(critic or None), **base)
     r = finish(ev)
     if r:
@@ -458,9 +532,9 @@ def _fmt(e: dict, policy: LimitPolicy = DEFAULT_POLICY) -> str:
         line += (f"\n            -> INVALID proof record: {problem}" if problem else
                  f"\n            -> checked: `{e['proof_run']['command']}` exited 0, "
                  f"output sha256 {e['proof_run']['output_sha256'][:12]}")
-    elif e.get("status") == "crossed":
+    elif policy.is_crossing(e.get("status")):
         line += "\n            -> unverified: text-only proof, no command was run"
-    if e.get("joint"):
+    if e.get("joint") is True:
         line += "\n            -> joint (human co-signed)"
     return line
 
@@ -490,8 +564,8 @@ def render(events: list[dict], policy: LimitPolicy = DEFAULT_POLICY) -> str:
         return "  ledger is empty — no limits found yet."
     vals = list(cur.values())
     n = len(vals)
-    crossed = sum(1 for e in vals if e.get("status") == "crossed")
-    checked = sum(1 for e in vals if e.get("status") == "crossed"
+    crossed = sum(1 for e in vals if policy.is_crossing(e.get("status")))
+    checked = sum(1 for e in vals if policy.is_crossing(e.get("status"))
                   and _proof_run_problem(e.get("proof_run")) is None)
     hard = sum(1 for e in vals if e.get("status") == policy.hard_status)
     surfaced = sum(1 for e in vals if e.get("status") == policy.surfaced_status)
@@ -508,13 +582,14 @@ def render(events: list[dict], policy: LimitPolicy = DEFAULT_POLICY) -> str:
 class Ledger:
     """A path + a policy. Every method routes its write through the firewall.
 
-    The path is confined to ``root`` (defaults to the ledger file's own directory).
+    The path is confined to ``root`` (defaults to the ledger file's own directory). A relative
+    path is relative to ``root`` if you pass one, and to the current directory if you do not.
     A stranger uses their own ontology simply by passing their own ``LimitPolicy``.
     """
 
     def __init__(self, path, policy: LimitPolicy = DEFAULT_POLICY, root=None, id_prefix="ll-"):
-        self.path = Path(path)
-        self.root = Path(root) if root is not None else self.path.resolve().parent
+        self.path = Path(path) if root is not None else Path(path).resolve()
+        self.root = Path(root) if root is not None else self.path.parent
         self.policy = policy
         self.id_prefix = id_prefix
 
@@ -525,12 +600,15 @@ class Ledger:
         return fold_events(self.load())
 
     def add(self, limit, domain, cls, note=None):
-        ev = add_limit(self.load(), limit, domain, cls, note, prefix=self.id_prefix)
-        return append_event(ev, self.path, self.root, self.policy)
+        return self._write(lambda events: (True, add_limit(
+            events, limit, domain, cls, note, prefix=self.id_prefix, policy=self.policy), ""))[1]
 
     def cross(self, lid, crossing, proof=None, joint=False, load_bearing=False, critic=None,
               proof_cmd=None, proof_timeout=PROOF_TIMEOUT_DEFAULT, proof_cwd=None):
-        ok, ev, msg = cross_limit(self.load(), lid, crossing, proof, joint=joint,
+        # The proof command runs OUTSIDE the lock: it can be slow, and it may use the ledger
+        # itself. append_event then re-validates against the current state under the lock.
+        events = read_ledger(self.path, self.root, missing_ok=True)
+        ok, ev, msg = cross_limit(events, lid, crossing, proof, joint=joint,
                                   load_bearing=load_bearing, critic=critic, policy=self.policy,
                                   proof_cmd=proof_cmd, proof_timeout=proof_timeout,
                                   proof_cwd=proof_cwd)
@@ -546,18 +624,20 @@ class Ledger:
         return self._restatus(lid, self.policy.hard_status, why)
 
     def _restatus(self, lid, status, why):
-        ok, ev, msg = _restatus(self.load(), lid, status, why, policy=self.policy)
-        if not ok:
-            return False, None, msg
-        ev = append_event(ev, self.path, self.root, self.policy)
-        return True, ev, msg
+        return self._write(lambda events: _restatus(events, lid, status, why, policy=self.policy))
 
     def note(self, lid, text):
-        ok, ev, msg = note_limit(self.load(), lid, text, policy=self.policy)
-        if not ok:
-            return False, None, msg
-        ev = append_event(ev, self.path, self.root, self.policy)
-        return True, ev, msg
+        return self._write(lambda events: note_limit(events, lid, text, policy=self.policy))
+
+    def _write(self, build):
+        """Hold the lock across the whole read, build, validate, append sequence, so
+        ``build(events) -> (ok, event, message)`` never works from a stale ledger."""
+        with _locked(self.path, self.root) as safe:
+            events = read_ledger(safe, self.root, missing_ok=True)
+            ok, ev, msg = build(events)
+            if not ok:
+                return False, None, msg
+            return True, _append_locked(ev, events, safe, self.policy), msg
 
     def query(self, status=None, domain=None, cls=None):
         return query_ledger(self.load(), status, domain, cls)

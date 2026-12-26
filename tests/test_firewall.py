@@ -14,16 +14,30 @@ These run against the worked-example policy (``agent_self_improvement``), whose
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import io
+import json
+import os
 import shlex
+import subprocess
 import sys
 import tempfile
+import textwrap
+import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from antilarp import ledger as lg  # noqa: E402
+from antilarp.cli import main as cli_main  # noqa: E402
 from antilarp.policies.agent_self_improvement import POLICY  # noqa: E402
+from antilarp.policy import LimitPolicy  # noqa: E402
+from antilarp.safe_io import MAX_BYTES  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
 
 PASSING_CMD = shlex.join([sys.executable, "-c", "print('ok')"])
 PROOF_RUN = lg.run_proof(PASSING_CMD)[0]
@@ -532,6 +546,404 @@ class FirewallTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             cli(["add", "--limit", "x"])
         self.assertEqual(cm.exception.code, 2)
+
+
+class IntegrityTests(unittest.TestCase):
+    """Authoritative reads, line framing, name matching, custom statuses, locking, paths."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name).resolve()
+        self.path = self.home / "ledger.jsonl"
+        self.book = lg.Ledger(self.path, POLICY)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli_main(["--ledger", str(self.path), *args])
+        return code, out.getvalue()
+
+    def _add(self, limit="a wall", cls="tooling"):
+        return self.book.add(limit, "capability", cls)
+
+    # --- authoritative reads ----------------------------------------------------
+
+    def _bad_ledgers(self):
+        """(name, bytes) for ledgers that exist but cannot be read in full."""
+        self._add()
+        good = self.path.read_bytes()
+        return [("malformed", good + b"not json\n"), ("torn", good + good[:20]),
+                ("non-dict", good + b"[1, 2]\n"), ("null", b"null\n"),
+                ("not utf-8", good + b'{"id": "\xff"}\n'),
+                ("oversized", good + b" " * MAX_BYTES)]
+
+    def test_replay_fails_unless_the_whole_ledger_was_read(self):
+        code, out = self._cli("replay", str(self.home / "missing.jsonl"))
+        self.assertEqual(code, 1)
+        self.assertIn("not found", out)
+        self.assertEqual(self._cli("replay", str(self.home))[0], 1)   # a directory
+        for name, data in self._bad_ledgers():
+            self.path.write_bytes(data)
+            code, out = self._cli("replay", str(self.path))
+            self.assertEqual(code, 1, name)
+            self.assertIn("cannot replay ledger", out, name)
+
+    def test_replay_accepts_an_existing_empty_ledger(self):
+        for data in (b"", b" \n\r\n\t\n"):
+            self.path.write_bytes(data)
+            code, out = self._cli("replay", str(self.path))
+            self.assertEqual(code, 0, out)
+            self.assertIn("empty", out)
+
+    def test_every_write_refuses_a_ledger_it_cannot_read(self):
+        marker = self.home / "ran"
+        cmd = shlex.join([sys.executable, "-c", f"open({str(marker)!r}, 'w')"])
+        for name, data in self._bad_ledgers():
+            self.path.write_bytes(data)
+            for args in (("add", "--limit", "x", "--domain", "capability", "--class", "tooling"),
+                         ("cross", "ll-0001", "--crossing", "x", "--proof-cmd", cmd),
+                         ("park", "ll-0001", "--why", "x"), ("hard", "ll-0001", "--why", "x"),
+                         ("note", "ll-0001", "--text", "x")):
+                code, out = self._cli(*args)
+                self.assertEqual(code, 1, (name, args))
+                self.assertIn("refused", out)
+            with self.assertRaises(ValueError):
+                self._add()
+            with self.assertRaises(ValueError):
+                lg.append_event(lg.add_limit([], "x", "capability", "tooling"), self.path, self.home, POLICY)
+            self.assertEqual(self.path.read_bytes(), data, name)
+        self.assertFalse(marker.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_inaccessible_ledger_refused(self):
+        self._add()
+        self.path.chmod(0)
+        self.assertEqual(self._cli("replay", str(self.path))[0], 1)
+        with self.assertRaisesRegex(ValueError, "unreadable"):
+            self._add()
+        self.path.chmod(0o400)   # readable, not writable: a refusal, not a traceback
+        self.assertEqual(self._cli("park", "ll-0001", "--why", "x")[0], 1)
+
+    def test_write_that_would_outgrow_the_limit_refused(self):
+        self.path.write_bytes(b" " * MAX_BYTES)
+        with self.assertRaisesRegex(ValueError, "would exceed"):
+            self._add()
+        self.assertEqual(self.path.stat().st_size, MAX_BYTES)
+
+    def test_append_after_an_unterminated_last_line(self):
+        self._add()
+        self.path.write_bytes(self.path.read_bytes().rstrip(b"\n"))
+        self.assertEqual(self._add("second")["id"], "ll-0002")
+        self.assertEqual(self._cli("replay", str(self.path))[0], 0)
+
+    # --- line framing -----------------------------------------------------------
+
+    def test_unicode_line_separators_round_trip(self):
+        text = "a\u2028b\u2029c\u0085d\\\u2028e\r\nf"
+        self._add(text)
+        self.assertEqual(self._add("next")["id"], "ll-0002")
+        self.assertEqual(self.book.state()["ll-0001"]["limit"], text)
+        raw = self.path.read_text(encoding="utf-8")
+        self.assertIn("\\u2028", raw)
+        self.assertEqual(len(raw.splitlines()), 2)
+        self.assertEqual(self._cli("replay", str(self.path))[0], 0)
+
+    def test_raw_separators_and_crlf_are_read_as_one_record(self):
+        # written by an older version, or by another tool
+        ev = lg._event("ll-0001", "found", limit="a\u2028b\u2029c\u0085d", domain="capability",
+                       **{"class": "tooling"})
+        self.path.write_bytes((json.dumps(ev, ensure_ascii=False) + "\r\n").encode("utf-8"))
+        self.assertEqual(lg.load_events(self.path, self.home), [ev])
+        self.assertEqual(lg.read_ledger(self.path, self.home), [ev])
+
+    def test_lone_surrogate_refused_without_touching_the_file(self):
+        self._add()
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "not plain JSON"):
+            self._add("\ud800")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    # --- strict JSON ------------------------------------------------------------
+
+    def test_non_finite_numbers_and_duplicate_keys_refused_on_read(self):
+        self._add()
+        good = self.path.read_bytes()
+        found = '{"id": "ll-0002", "status": "found", "limit": "x", "domain": "capability", "class": "tooling"'
+        for tail in (', "n": NaN}', ', "n": Infinity}', ', "n": -Infinity}', ', "n": [{"m": NaN}]}',
+                     ', "n": 1e999}', ', "n": -1e999}',      # overflow to infinity when parsed
+                     ', "status": "found"}', ', "n": {"a": 1, "a": 2}}'):
+            data = good + (found + tail + "\n").encode()
+            self.path.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "malformed JSON", msg=tail):
+                lg.read_ledger(self.path, self.home)
+            code, out = self._cli("replay", str(self.path))
+            self.assertEqual(code, 1, tail)
+            self.assertIn("cannot replay ledger", out)
+            with self.assertRaises(ValueError, msg=tail):
+                self._add()
+            self.assertEqual(self.path.read_bytes(), data)
+
+    def test_duplicate_status_cannot_hide_a_crossing_from_replay(self):
+        self._add()
+        with self.path.open("a") as f:
+            f.write('{"id": "ll-0001", "status": "crossed", "status": "found"}\n')
+        code, out = self._cli("replay", str(self.path))
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate key", out)
+
+    def test_non_finite_numbers_and_duplicate_keys_refused_on_write(self):
+        self._add()
+        before = self.path.read_bytes()
+        for extra in (float("nan"), float("inf"), float("-inf"), {1: "a", "1": "b"}):
+            with self.assertRaisesRegex(ValueError, "not plain JSON", msg=repr(extra)):
+                lg.append_event({"id": "ll-0001", "status": "found", "extra": extra},
+                                self.path, self.home, POLICY)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    # --- the human co-sign is a real boolean ------------------------------------
+
+    def test_non_boolean_joint_is_not_a_cosign(self):
+        self.book.add("w", "identity", "flinch")
+        before = self.path.read_bytes()
+        for joint in ("false", "true", 1, [False], None):
+            ev = {"id": "ll-0001", "status": "crossed", "crossing": "x", "proof": "y",
+                  "proof_run": PROOF_RUN, "joint": joint}
+            with self.assertRaisesRegex(ValueError, "not auto-crossed", msg=repr(joint)):
+                lg.append_event(ev, self.path, self.home, POLICY)
+            self.path.write_bytes(before + json.dumps(ev).encode() + b"\n")
+            code, out = self._cli("replay", str(self.path))
+            self.assertEqual(code, 1, joint)
+            self.assertIn("not auto-crossed", out)
+            self.assertNotIn("human co-signed", self._cli("list")[1])
+            self.path.write_bytes(before)
+
+    def test_api_refuses_a_non_boolean_joint(self):
+        self.book.add("w", "identity", "flinch")
+        before = self.path.read_bytes()
+        marker = self.home / "ran"
+        cmd = shlex.join([sys.executable, "-c", f"open({str(marker)!r}, 'w')"])
+        for joint in ("false", "", 1, 0, None):
+            with self.assertRaises(TypeError, msg=repr(joint)):
+                self.book.cross("ll-0001", "x", joint=joint, proof_cmd=cmd)
+            with self.assertRaises(TypeError, msg=repr(joint)):
+                lg.cross_limit(self.book.load(), "ll-0001", "x", "y", joint=joint, policy=POLICY)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertTrue(self.book.cross("ll-0001", "x", joint=True, proof_cmd=cmd)[0])
+
+    # --- limit text -------------------------------------------------------------
+
+    def test_new_limit_needs_text(self):
+        for fields in ({}, {"limit": ""}, {"limit": "  "}, {"limit": None}, {"limit": 7}):
+            ev = {"id": "ll-0001", "status": "found", "domain": "capability", "class": "tooling", **fields}
+            with self.assertRaisesRegex(ValueError, "limit text", msg=repr(fields)):
+                lg.append_event(ev, self.path, self.home, POLICY)
+        self.assertEqual(self._cli("add", "--limit", " ", "--domain", "capability", "--class", "tooling")[0], 1)
+        self.assertEqual(self.book.load(), [])
+
+    def test_sparse_event_cannot_erase_limit_text(self):
+        self._add("keep me")
+        for blank in ("", None):
+            with self.assertRaisesRegex(ValueError, "immutable"):
+                lg.append_event({"id": "ll-0001", "status": "found", "limit": blank},
+                                self.path, self.home, POLICY)
+        lg.append_event({"id": "ll-0001", "status": "found"}, self.path, self.home, POLICY)
+        cur = self.book.state()["ll-0001"]
+        self.assertEqual((cur["limit"], cur["domain"], cur["class"]), ("keep me", "capability", "tooling"))
+        self.assertIn("keep me", self.book.render())
+        self.assertEqual(self.book.query(cls="tooling")[0]["limit"], "keep me")
+        self.assertTrue(self.book.park("ll-0001", "later")[0])   # carries the text forward again
+        self.assertEqual(self.book.load()[-1]["limit"], "keep me")
+        self.assertEqual(self._cli("replay", str(self.path))[0], 0)
+
+    # --- the agent's own name ---------------------------------------------------
+
+    def _critic(self, policy, by):
+        self.book.policy = policy
+        return self.book.cross("ll-0001", "x", proof_cmd=PASSING_CMD, load_bearing=True,
+                               critic={"by": by, "verdict": "confirm"})
+
+    def test_configured_names_match_in_any_case_or_punctuation(self):
+        self._add()
+        for name in ("My-Agent", "MY AGENT", "my_agent!", "(My.Agent)"):
+            policy = replace(POLICY, self_identities=frozenset({name}))
+            for by in ("my-agent", "MyAgent", "m.y agent", name):
+                ok, _, msg = self._critic(policy, by)
+                self.assertFalse(ok, (name, by))
+                self.assertIn("not self", msg)
+        self.assertTrue(self._critic(policy, "reviewer")[0])
+
+    def test_empty_critic_refused_by_any_policy(self):
+        self._add()
+        for names in (frozenset(), frozenset({"bot"})):
+            for by in ("", "   ", "...", "\u2063", None, 7):
+                ok, _, msg = self._critic(replace(POLICY, self_identities=names), by)
+                self.assertFalse(ok, (names, by))
+                self.assertIn("not self", msg)
+
+    # --- custom statuses --------------------------------------------------------
+
+    def test_custom_status_obeys_every_crossing_rule(self):
+        policy = replace(POLICY, statuses=(*POLICY.statuses, "solved"),
+                         terminal=(*POLICY.terminal, "solved"))
+        self.book.policy = policy
+        self._add()
+        self._add(cls="substrate")
+        self.book.add("w", "identity", "flinch")
+        proof = {"crossing": "x", "proof": "y", "proof_run": PROOF_RUN}
+
+        def solve(lid, **fields):
+            return lg.append_event({"id": lid, "status": "solved", **fields}, self.path, self.home, policy)
+
+        for lid, fields, why in (
+                ("ll-0001", {}, "no fake green"),
+                ("ll-0001", {"crossing": "x", "proof": "y"}, "executable proof"),
+                ("ll-0001", {**proof, "load_bearing": True}, "DECORRELATED"),
+                ("ll-0002", proof, "never be crossed"),
+                ("ll-0003", proof, "not auto-crossed")):
+            with self.assertRaisesRegex(ValueError, why):
+                solve(lid, **fields)
+        solve("ll-0001", **proof)
+        self.assertIn("1 crossed (1 command-checked)", self.book.render())
+        with self.assertRaisesRegex(ValueError, "terminal"):
+            solve("ll-0001", **proof)
+
+    def test_incoherent_status_vocabularies_refused_at_construction(self):
+        for bad in ({"statuses": (*POLICY.statuses, "solved")},        # a non-terminal crossing
+                    {"terminal": ("substrate-hard", "parked")},        # crossed could be re-crossed
+                    {"terminal": (*POLICY.terminal, "surfaced")},
+                    {"terminal": (*POLICY.terminal, "found")},
+                    {"found_status": "crossed"}, {"surfaced_status": "crossed"},
+                    {"hard_status": "crossed"}, {"hard_status": "parked"},
+                    {"self_identities": "agent"},
+                    {"terminal": ("crossed", "substrate-hard")},       # parked could be reopened
+                    {"terminal": ("crossed", "parked")}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                LimitPolicy(**bad)
+        for role in POLICY.statuses:   # every role must be a known status
+            with self.assertRaisesRegex(ValueError, "listed in statuses", msg=role):
+                LimitPolicy(statuses=tuple(s for s in POLICY.statuses if s != role))
+
+    def test_renamed_vocabulary_works_end_to_end(self):
+        self.book.policy = LimitPolicy(
+            statuses=("open", "crossed", "wall", "parked", "raised"),
+            terminal=("crossed", "wall", "parked"),
+            found_status="open", hard_status="wall", surfaced_status="raised")
+        self.assertEqual(self._add()["status"], "open")
+        self._add(cls="substrate")
+        self.book.add("w", "identity", "flinch")
+        self.assertTrue(self.book.note("ll-0001", "n")[0])
+        self.assertTrue(self.book.cross("ll-0001", "x", proof_cmd=PASSING_CMD)[0])
+        self.assertTrue(self.book.hard("ll-0002", "x")[0])
+        self.assertTrue(self.book.cross("ll-0003", "x")[0])
+        self.assertEqual([e["status"] for e in self.book.state().values()], ["crossed", "wall", "raised"])
+
+    # --- locking ----------------------------------------------------------------
+
+    def test_concurrent_processes_never_share_an_id_or_lose_a_write(self):
+        self._add("shared")
+        code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                "from antilarp import Ledger\n"
+                "book = Ledger(sys.argv[2])\n"
+                "for i in range(10):\n"
+                "    book.add(f'{sys.argv[3]}-{i}', 'capability', 'tooling')\n"
+                "    book.note('ll-0001', f'<{sys.argv[3]}-{i}>')\n")
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(REPO), str(self.path), str(n)])
+                 for n in range(5)]
+        self.assertEqual([p.wait(timeout=60) for p in procs], [0] * 5)
+        wanted = {f"{n}-{i}" for n in range(5) for i in range(10)}
+        state = self.book.state()
+        self.assertEqual({e["limit"] for e in state.values()}, wanted | {"shared"})
+        self.assertEqual(len(state), 51)
+        for tag in wanted:
+            self.assertIn(f"<{tag}>", state["ll-0001"]["note"])
+        self.assertEqual(self._cli("replay", str(self.path))[0], 0)
+
+    def test_id_is_allocated_under_the_lock(self):
+        got = []
+        with open(f"{self.path}.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            t = threading.Thread(target=lambda: got.append(self._add("mine")))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())   # waiting for the lock
+            self.path.write_text(json.dumps(lg.add_limit([], "theirs", "capability", "tooling")) + "\n")
+        t.join(10)
+        self.assertEqual([e["id"] for e in got], ["ll-0002"])
+
+    def test_crossing_is_revalidated_after_its_proof_command(self):
+        # the command parks the limit, which also shows that the lock is not held while it runs
+        self._add()
+        cmd = shlex.join([sys.executable, "-c",
+                          "import sys; sys.path.insert(0, sys.argv[1])\n"
+                          "from antilarp import Ledger; Ledger(sys.argv[2]).park('ll-0001', 'x')",
+                          str(REPO), str(self.path)])
+        code, out = self._cli("cross", "ll-0001", "--crossing", "x", "--proof-cmd", cmd)
+        self.assertEqual(code, 1)
+        self.assertIn("terminal", out)
+        self.assertEqual(self.book.state()["ll-0001"]["status"], "parked")
+
+    def test_stale_id_cannot_replace_another_limit(self):
+        stale = lg.add_limit([], "mine", "capability", "tooling")
+        self._add("theirs")
+        with self.assertRaisesRegex(ValueError, "immutable"):
+            lg.append_event(stale, self.path, self.home, POLICY)
+        self.assertEqual(self.book.state()["ll-0001"]["limit"], "theirs")
+
+    # --- paths ------------------------------------------------------------------
+
+    def test_relative_ledger_path(self):
+        (self.home / "data").mkdir()
+        old = os.getcwd()
+        os.chdir(self.home)
+        try:
+            lg.Ledger("data/claims.jsonl").add("x", "capability", "tooling")
+            self.assertTrue((self.home / "data" / "claims.jsonl").is_file())
+            self.assertFalse((self.home / "data" / "data").exists())
+            lg.Ledger("claims.jsonl", root="data").add("y", "capability", "tooling")
+        finally:
+            os.chdir(old)
+        self.assertEqual(len(lg.Ledger(self.home / "data" / "claims.jsonl").load()), 2)
+
+
+class PrivacyGateTests(unittest.TestCase):
+    """The CI grep gate, run as written in the workflow file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        step = ci.split("- name: Privacy grep gate", 1)[1].split("run: |\n", 1)[1]
+        self.script = textwrap.dedent(step.split("\n      - ", 1)[0])
+
+    def _run(self, path=None):
+        env = {**os.environ, "PATH": path or os.environ["PATH"]}
+        p = subprocess.run(["/bin/bash", "-e", "-c", self.script], cwd=self.dir, env=env,
+                           capture_output=True, text=True)
+        return p.returncode, p.stdout
+
+    def test_clean_tree_passes_and_a_match_fails(self):
+        (self.dir / "a.md").write_text("nothing here\n")
+        code, out = self._run()
+        self.assertEqual(code, 0)
+        self.assertIn("clean", out)
+        (self.dir / "a.md").write_text("/" + "Users/someone/x\n")   # split: the gate scans this file
+        code, out = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("PRIVACY GATE FAILED", out)
+
+    def test_grep_error_fails_the_gate(self):
+        fake = self.dir / "grep"
+        for status in (2, 127):
+            fake.write_text(f"#!/bin/sh\nexit {status}\n")
+            fake.chmod(0o755)
+            code, out = self._run(f"{self.dir}:{os.environ['PATH']}")
+            self.assertNotEqual(code, 0, status)
+            self.assertNotIn("clean", out)
 
 
 if __name__ == "__main__":

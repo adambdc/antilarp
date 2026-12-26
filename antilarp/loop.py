@@ -17,7 +17,7 @@ domain needs a co-sign, the hard class can never cross). No irreversible-externa
 action — the one human-in-the-loop line.
 
 REVERSIBILITY MECHANISM. The default snapshot uses ``git commit-tree`` (a full
-restore point that does not disturb the working tree) — it assumes the agent's work
+restore point that does not disturb the working tree or the index) — it assumes the agent's work
 lives in a git repo. If your "crossings" are not git-tracked changes, pass your own
 ``snapshot_fn``/``snapshot`` callable (e.g. a filesystem copy, or a no-op that warns).
 The harness only requires *a* reversibility primitive, not git specifically.
@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,20 +45,35 @@ def _now() -> str:
 
 
 def git_snapshot(root: Path, label: str = "") -> str:
-    """The default reversibility primitive: a full restore point (tracked + untracked)
-    that does NOT disturb the working tree. Swap this out for a non-git environment."""
-    def _git(*args, check=False):
-        p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
-        if check and p.returncode != 0:
+    """The default reversibility primitive: a full restore point (tracked + untracked, minus
+    ignored files that are not in HEAD) that does NOT disturb the working tree or the real
+    index. It stages into a temporary index, so a failure at any step leaves the user's staged
+    changes alone. That index lives in the git directory, which ``git add`` never stages; the
+    system temp directory could be inside the working tree. Swap this out for a non-git
+    environment."""
+    env = dict(os.environ)
+
+    def _git(*args, ok=(0,)):
+        p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, env=env)
+        if p.returncode not in ok:
             raise RuntimeError(f"git {' '.join(args)} -> {p.returncode}: {p.stderr.strip()}")
         return p.stdout.strip()
 
-    _git("add", "-A")
-    tree = _git("write-tree", check=True)
-    head = _git("rev-parse", "HEAD", check=True)
-    snap = _git("commit-tree", tree, "-p", head, "-m", f"antilarp snapshot {label} {_now()}", check=True)
-    _git("reset", "-q")  # unstage; working tree unchanged
-    return snap
+    # the path git prints can be relative to root; joining leaves an absolute one unchanged
+    git_dir = (Path(root) / _git("rev-parse", "--git-dir")).resolve()
+    tmp = tempfile.mkdtemp(prefix="antilarp-index-", dir=git_dir)
+    env["GIT_INDEX_FILE"] = os.path.join(tmp, "index")
+    try:
+        # exit 1 with no output means a repository with no commits yet
+        head = _git("rev-parse", "--verify", "--quiet", "HEAD", ok=(0, 1))
+        if head:
+            _git("read-tree", head)
+        _git("add", "-A")
+        tree = _git("write-tree")
+        parent = ("-p", head) if head else ()
+        return _git("commit-tree", tree, *parent, "-m", f"antilarp snapshot {label} {_now()}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 class Loop:

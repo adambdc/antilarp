@@ -97,10 +97,12 @@ When it writes an event, the ledger checks that:
 - every crossing has a record of a proof command that ran and exited 0;
 - a load-bearing claim also has a `confirm` verdict and a critic label that does not match the agent's own names;
 - a substrate limit is never crossed, and an identity limit is crossed only with the co-sign flag;
-- a limit's domain and class never change, and a decided limit stays decided;
-- the ledger file is inside its allowed directory.
+- a limit's text, domain and class never change, and a decided limit stays decided;
+- the ledger file is inside its allowed directory, and every existing line in it can be read.
 
-`antilarp replay FILE` applies the same rules to a saved ledger, except the file location check. It exits 1 if it refuses any event, including a crossing with no `proof_run` or with a recorded non-zero exit code. Replay reads the stored record and never runs the stored command.
+Writers take turns through a lock file next to the ledger, `<ledger>.lock`. Two agents can share one ledger without reusing an ID. The lock is not held while a proof command runs, so the ledger checks the claim again before it saves it. Writing needs macOS or Linux.
+
+`antilarp replay FILE` applies the same rules to a saved ledger, except the file location check. It exits 1 if it refuses any event, including a crossing with no `proof_run` or with a recorded non-zero exit code. It also exits 1 if the file is missing, unreadable, larger than 5 MB or contains a malformed line. A line with a repeated key, `NaN` or an infinite number counts as malformed. An existing empty file passes. Replay reads the stored record and never runs the stored command.
 
 Ledgers from before this rule still load. Replay refuses every crossing in them that has no `proof_run`, and `list` shows those crossings as `unverified`. They stay closed, so to prove one, add the limit again and cross the new entry with a command.
 
@@ -122,7 +124,7 @@ Ledgers from before this rule still load. Replay refuses every crossing in them 
 - mark a crossing as undone. Crossings are final, so record a new limit if a fix stops working.
 - protect against an agent and a critic who cooperate to deceive it.
 
-Two helpers have limits too. The `probe` command finds candidate limits by matching words, so it misses some and flags others wrongly. The snapshot in `antilarp/loop.py` needs git with at least one commit, and restoring from it brings back old file contents but does not delete files created since. If the ledger is in the same repository, restore specific files, because restoring everything also rewinds the ledger.
+Two helpers have limits too. The `probe` command finds candidate limits by matching words, so it misses some and flags others wrongly. The snapshot in `antilarp/loop.py` needs git. It leaves your staged changes alone, but it skips ignored files that are not in the last commit. Restoring from it brings back old file contents but does not delete files created since. If the ledger is in the same repository, restore specific files, because restoring everything also rewinds the ledger.
 
 ## Install and run
 
@@ -133,7 +135,7 @@ $ antilarp --help
 
 You can also skip the install and run `python3 -m antilarp` from the clone.
 
-Run all 80 tests with one command:
+Run all 114 tests with one command:
 
 ```console
 $ python3 -m unittest discover -s tests
@@ -141,13 +143,13 @@ $ python3 -m unittest discover -s tests
 
 | Test file | Tests | Covers |
 | --- | --- | --- |
-| `tests/test_firewall.py` | 49 | The ledger rules, including forged events, disguised self-review and writes outside the root |
+| `tests/test_firewall.py` | 77 | The ledger rules, including forged events, disguised self-review, damaged ledgers, concurrent writers and writes outside the root, plus the CI privacy check |
 | `tests/test_executable_proof.py` | 22 | Proof commands, refused text-only claims, tampered records, and the README demo above |
-| `tests/test_loop.py` | 9 | The stop flag, cycle cap and snapshot record of the loop helper |
+| `tests/test_loop.py` | 15 | The stop flag, cycle cap and git snapshot of the loop helper |
 
 CI runs each file on Python 3.10, 3.11 and 3.12, then runs `examples/replay_demo.py`. That script replays the [sample ledger](examples/sample-ledger.jsonl) and shows five refused claims. The sample is illustrative, but the proof commands on its two crossings are real: `examples/verify_dedupe.py` and `examples/verify_export.py` ship here, and a test reruns both and compares the hashes.
 
-To use your own agent name, domains or classes, build a `LimitPolicy`. Start from `antilarp/policies/agent_self_improvement.py`, and change `AGENT_NAME` so the ledger can reject your agent as its own critic.
+To use your own agent name, domains or classes, build a `LimitPolicy`. Start from `antilarp/policies/agent_self_improvement.py`, and change `AGENT_NAME` so the ledger can reject your agent as its own critic. Case and punctuation in the name do not matter. If you add a status, list it in both `statuses` and `terminal`: the ledger treats it as a crossing and applies the same rules.
 
 ## The loop helper
 

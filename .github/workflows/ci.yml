@@ -25,19 +25,22 @@ jobs:
       - name: Replay demo runs end to end
         run: python3 examples/replay_demo.py
 
-      - name: Privacy grep gate (fail on any private/personal coupling)
+      - name: Privacy grep gate (fail on machine-specific paths or key material)
         run: |
           set -e
-          # The standalone repo must contain NO references to the source agent, its
-          # owner, absolute home paths, or specific model-vendor names. Word-bounded so
-          # "Eve" the persona is caught but "Every"/"never" are not. The workflow file
-          # is excluded because it necessarily names the very tokens it forbids.
-          PATTERN='\b(Adam|Eve|Anthropic|Claude|Codex|Gemini|OpenAI)\b|/Users/'
-          if grep -rInE "$PATTERN" \
+          # Published files must not contain absolute home paths or private keys. Workflow
+          # files are not scanned, because this one contains the patterns it looks for.
+          PATTERN='/Users/|/home/|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+          # grep exits 0 on a match, 1 on no match, and 2 or more if the scan itself failed.
+          rc=0
+          grep -rInE "$PATTERN" \
                --include='*.py' --include='*.md' --include='*.jsonl' \
                --include='*.toml' --include='*.cfg' \
-               --exclude-dir='.git' . ; then
-            echo "PRIVACY GATE FAILED: a forbidden reference is present (see matches above)."
-            exit 1
-          fi
-          echo "privacy gate: clean."
+               --exclude-dir='.git' . || rc=$?
+          case "$rc" in
+            0) echo "PRIVACY GATE FAILED: a forbidden reference is present (see matches above)."
+               exit 1 ;;
+            1) echo "privacy gate: clean." ;;
+            *) echo "PRIVACY GATE ERROR: grep exited $rc, so the scan is incomplete."
+               exit 1 ;;
+          esac

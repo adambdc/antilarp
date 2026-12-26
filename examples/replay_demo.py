@@ -32,7 +32,7 @@ def show_accepted() -> int:
     print("=" * 72)
     print("REPLAY: examples/sample-ledger.jsonl, folded through the real validator")
     print("=" * 72)
-    events = L.load_events(SAMPLE, SAMPLE.resolve().parent)
+    events = L.read_ledger(SAMPLE, SAMPLE.resolve().parent)
     seen: list[dict] = []
     bugs = 0
     for ev in events:

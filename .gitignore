@@ -13,6 +13,7 @@ venv/
 
 # Runtime ledger + loop state (the repo ships only the example ledger)
 /anti-larp-ledger.jsonl
+*.jsonl.lock
 antilarp-loop-state.json
 antilarp-loop.log
 antilarp-loop.STOP

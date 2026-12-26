@@ -31,7 +31,8 @@ from __future__ import annotations
 from ..policy import LimitPolicy
 
 # The agent's own name — added to the critic reject-set so it cannot self-attest a
-# load-bearing crossing. Replace with your agent's name when you deploy.
+# load-bearing crossing. Replace with your agent's name when you deploy. Case and
+# punctuation do not matter: names are compared by their letters and digits.
 AGENT_NAME = "agent"
 
 POLICY = LimitPolicy(

@@ -8,7 +8,9 @@ The firewall logic in ``ledger.validate()`` is a fixed PROPERTY; only the
   - which ``classes`` are valid, and which one is the SUBSTRATE / anti-LARP class
     whose only terminal is ``substrate-hard`` and which can NEVER be ``crossed``
     (``hard_class``);
-  - which ``statuses`` exist and which are ``terminal`` (no further transition);
+  - which ``statuses`` exist and which are ``terminal`` (no further transition). A status
+    you add is a crossing under another name: it must be terminal, and the validator holds
+    it to every crossing rule;
   - the ``self_identities`` set a load-bearing critic's ``by`` label must NOT
     collapse to (the anti-self-attestation guard);
   - whether EVERY crossing needs a passing proof command (``require_executable_proof``,
@@ -24,7 +26,14 @@ property is identical while every name is yours to choose.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+
+
+def identity_core(label: str) -> str:
+    """The lowercase ASCII letters and digits of a name. Applied to configured names and to
+    critic labels alike, so case and punctuation cannot tell the two apart."""
+    return re.sub(r"[^a-z0-9]", "", label.lower())
 
 
 @dataclass(frozen=True)
@@ -64,8 +73,8 @@ class LimitPolicy:
     # the status a brand-new limit must start in
     found_status: str = "found"
 
-    # the reject-set: a load-bearing critic's ``by`` label, reduced to its alnum core,
-    # must NOT be one of these — that is the agent attesting to its own crossing. The
+    # the reject-set: a load-bearing critic's ``by`` label must NOT match one of these, both
+    # sides reduced by ``identity_core``; an empty label never passes, listed here or not — that is the agent attesting to its own crossing. The
     # generic "is this a genuine, non-self, named second party?" gate. Ship neutral
     # defaults plus the agent's own name in a concrete policy.
     self_identities: frozenset[str] = frozenset({"", "self", "me"})
@@ -84,8 +93,42 @@ class LimitPolicy:
         "surfaced": "~",
     })
 
+    def __post_init__(self) -> None:
+        """Refuse a vocabulary that would let a status slip past the crossing rules."""
+        roles = (self.found_status, self.surfaced_status, self.hard_status, "crossed", "parked")
+        if len(set(roles)) != len(roles):
+            raise ValueError(f"policy: found, surfaced, hard, 'crossed' and 'parked' statuses "
+                             f"must all differ: {roles}")
+        for status in roles:
+            if status not in self.statuses:
+                raise ValueError(f"policy: status {status!r} must be listed in statuses")
+        for status in ("crossed", "parked", self.hard_status):
+            if not self.is_terminal(status):
+                raise ValueError(f"policy: decided status {status!r} must be listed in terminal")
+        for status in (self.found_status, self.surfaced_status):
+            if self.is_terminal(status):
+                raise ValueError(f"policy: open status {status!r} cannot be terminal")
+        for status in self.statuses:
+            if self.is_crossing(status) and not self.is_terminal(status):
+                raise ValueError(f"policy: status {status!r} counts as a crossing, so it must "
+                                 f"be listed in terminal")
+        if isinstance(self.self_identities, str) or not all(
+                isinstance(s, str) for s in self.self_identities):
+            raise ValueError("policy: self_identities must be a set of strings")
+
     def is_terminal(self, status: str) -> bool:
         return status in self.terminal
+
+    def is_crossing(self, status: str) -> bool:
+        """True for ``crossed`` and for any added status: whatever is not open, parked or the
+        hard terminal claims that the limit was resolved."""
+        return status in self.statuses and status not in (
+            self.found_status, self.surfaced_status, self.hard_status, "parked")
+
+    def is_self(self, label: str) -> bool:
+        """True if a critic label is empty or names the agent itself."""
+        core = identity_core(label)
+        return not core or core in {identity_core(s) for s in self.self_identities}
 
     def requires_joint(self, domain: str) -> bool:
         return domain in self.joint_required_domains

@@ -97,8 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
     qy.add_argument("--status"); qy.add_argument("--domain"); qy.add_argument("--class", dest="klass")
     qy.add_argument("--count", action="store_true"); qy.add_argument("--json", action="store_true")
 
-    rp = sub.add_parser("replay", help="re-validate a ledger file (exit 1 if any event is refused; never runs "
-                                       "recorded commands)")
+    rp = sub.add_parser("replay", help="re-validate a ledger file (exit 1 if any event is refused or the "
+                                       "file cannot be read in full; never runs recorded commands)")
     rp.add_argument("file", help="a JSONL ledger to fold and render")
 
     return ap
@@ -112,7 +112,10 @@ def main(argv=None) -> int:
     if args.cmd == "replay":
         path = Path(args.file).resolve()   # absolute, so confinement under root doesn't double-nest a relative path
         root = path.parent
-        events = L.load_events(path, root)
+        try:
+            events = L.read_ledger(path, root)
+        except ValueError as e:
+            print(f"  refused: cannot replay ledger: {e}"); return 1
         # re-validate every event through the REAL firewall so a stranger sees the gate work
         seen: list[dict] = []
         refused = []
@@ -132,11 +135,17 @@ def main(argv=None) -> int:
     ledger = Path(args.ledger).resolve()  # absolute so the relative default isn't re-nested under root
     root = Path(args.root).resolve() if args.root else ledger.parent
 
-    def commit(ev):
+    book = L.Ledger(ledger, policy, root)
+
+    def write(action) -> int:
+        """Run one Ledger write and report it. ``action() -> (ok, event, message)``."""
         try:
-            return L.append_event(ev, ledger, root, policy), None
+            ok, ev, msg = action()
         except ValueError as e:
-            return None, str(e)
+            ok, ev, msg = False, None, str(e)
+        if not ok:
+            print(f"  refused: {msg}"); return 1
+        print(f"  {msg}"); print(L._fmt(ev, policy)); return 0
 
     if args.cmd == "probe":
         from . import probe as P
@@ -160,47 +169,28 @@ def main(argv=None) -> int:
             print("\n  these are CANDIDATES (signal, not authority — you judge which is a real wall).")
         return 0
 
-    events = L.load_events(ledger, root)
-
     if args.cmd == "add":
-        ev, err = commit(L.add_limit(events, args.limit, args.domain, args.klass, args.note))
-        if err:
-            print(f"  refused: {err}"); return 1
-        print("  found:"); print(L._fmt(ev, policy)); return 0
+        return write(lambda: (True, book.add(args.limit, args.domain, args.klass, args.note), "found:"))
 
     if args.cmd == "cross":
         critic = None
         if args.critic_by or args.critic_verdict or args.critic_note:
             critic = {"by": args.critic_by or "", "verdict": args.critic_verdict or "",
                       "note": args.critic_note or ""}
-        ok, ev, msg = L.cross_limit(events, args.id, args.crossing, args.proof, args.joint,
-                                    load_bearing=args.load_bearing, critic=critic, policy=policy,
-                                    proof_cmd=args.proof_cmd, proof_timeout=args.proof_timeout)
-        if not ok:
-            print(f"  refused: {msg}"); return 1
-        _, err = commit(ev)
-        if err:
-            print(f"  refused: {err}"); return 1
-        print(f"  {msg}"); print(L._fmt(ev, policy)); return 0
+        return write(lambda: book.cross(args.id, args.crossing, args.proof, args.joint,
+                                        load_bearing=args.load_bearing, critic=critic,
+                                        proof_cmd=args.proof_cmd, proof_timeout=args.proof_timeout))
 
-    if args.cmd in ("park", "hard"):
-        status = "parked" if args.cmd == "park" else policy.hard_status
-        ok, ev, msg = L._restatus(events, args.id, status, args.why, policy=policy)
-        if not ok:
-            print(f"  refused: {msg}"); return 1
-        _, err = commit(ev)
-        if err:
-            print(f"  refused: {err}"); return 1
-        print(f"  {msg}"); print(L._fmt(ev, policy)); return 0
+    if args.cmd == "park":
+        return write(lambda: book.park(args.id, args.why))
+
+    if args.cmd == "hard":
+        return write(lambda: book.hard(args.id, args.why))
 
     if args.cmd == "note":
-        ok, ev, msg = L.note_limit(events, args.id, args.text, policy=policy)
-        if not ok:
-            print(f"  refused: {msg}"); return 1
-        _, err = commit(ev)
-        if err:
-            print(f"  refused: {err}"); return 1
-        print(f"  {msg}"); print(L._fmt(ev, policy)); return 0
+        return write(lambda: book.note(args.id, args.text))
+
+    events = book.load()   # list and query only display, so they show what is readable and warn
 
     if args.cmd == "query":
         matched = L.query_ledger(events, args.status, args.domain, args.klass)
